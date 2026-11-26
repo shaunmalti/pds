@@ -18,6 +18,10 @@ pdi <query>        pick a hit with fzf
 In a terminal, each result's path is a clickable link (OSC 8; Cmd-click in
 iTerm2): the folder part opens the topic folder, the file name opens the file.
 
+Alfred (needs the Powerpack): `python3 alfred/build.py && open
+alfred/pds.alfredworkflow`, then type `pd <query>`. Enter opens the section in
+VS Code at its line, Cmd+Enter opens the folder, Shift previews.
+
 Install: `cargo install --path .`, then source `shell/pds.sh` from your shell
 profile. `PDS_ROOT` and `PDS_DB` override the docs folder and index location
 (default `~/.cache/pds/index.db`; the model is cached in `~/.cache/pds/models`).

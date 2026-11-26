@@ -54,6 +54,9 @@ struct Cli {
     /// Print only absolute `path:line` per result, for editors and fzf
     #[arg(short, long)]
     paths: bool,
+    /// Print results as Alfred Script Filter JSON
+    #[arg(long, conflicts_with = "paths")]
+    alfred: bool,
     /// Sync the index and embed any new chunks, then exit
     #[arg(long)]
     index: bool,
@@ -162,6 +165,10 @@ fn main() -> Result<()> {
     let mut embedder = Embedder { model: None, quiet: cli.quiet };
     let query = cli.query.join(" ");
 
+    if cli.alfred && query.trim().is_empty() {
+        println!(r#"{{"items":[{{"title":"Search personal docs…","valid":false}}]}}"#);
+        return Ok(());
+    }
     if cli.index || cli.rebuild || query.trim().is_empty() {
         embed_pending(&mut store, &mut embedder, cli.quiet)?;
         if !cli.quiet {
@@ -193,6 +200,7 @@ fn main() -> Result<()> {
     let mut per_doc: HashMap<String, usize> = HashMap::new();
     let mut sections: HashSet<(String, String)> = HashSet::new();
     let mut shown = 0;
+    let mut alfred_items: Vec<String> = Vec::new();
     let color = !cli.paths && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     for id in hits {
         let row = store.chunk(id)?;
@@ -206,7 +214,9 @@ fn main() -> Result<()> {
         }
         *seen += 1;
         shown += 1;
-        if cli.paths {
+        if cli.alfred {
+            alfred_items.push(alfred_item(&row, &cli.root, &terms));
+        } else if cli.paths {
             println!("{}:{}", cli.root.join(&row.path).display(), row.line);
         } else {
             print_hit(shown, &row, &cli.root, &terms, color);
@@ -215,10 +225,51 @@ fn main() -> Result<()> {
             break;
         }
     }
-    if shown == 0 && !cli.quiet {
+    if cli.alfred {
+        if alfred_items.is_empty() {
+            alfred_items.push(r#"{"title":"No matches","valid":false}"#.to_string());
+        }
+        println!(r#"{{"items":[{}]}}"#, alfred_items.join(","));
+    } else if shown == 0 && !cli.quiet {
         eprintln!("pds: no matches");
     }
     Ok(())
+}
+
+/// One Alfred Script Filter result. Enter passes `path:line` on to the
+/// workflow; Cmd+Enter passes the folder; Shift previews the file.
+fn alfred_item(row: &store::ChunkRow, root: &Path, terms: &[String]) -> String {
+    let file = root.join(&row.path);
+    let folder = file.parent().unwrap_or(root);
+    let title = if row.heading.is_empty() {
+        row.title.clone()
+    } else {
+        format!("{} › {}", row.title, row.heading)
+    };
+    let snippet = snippet(&row.body, terms).into_iter().next().unwrap_or_default();
+    format!(
+        r#"{{"title":{},"subtitle":{},"arg":{},"quicklookurl":{},"mods":{{"cmd":{{"arg":{},"subtitle":"Open folder in Finder"}}}}}}"#,
+        json(&title),
+        json(&format!("{}:{}  ·  {snippet}", row.path, row.line)),
+        json(&format!("{}:{}", file.display(), row.line)),
+        json(&file.to_string_lossy()),
+        json(&folder.to_string_lossy()),
+    )
+}
+
+/// A JSON string literal.
+fn json(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Lower-cased alphanumeric words, minus stopwords (unless that leaves nothing).
@@ -377,6 +428,11 @@ mod tests {
     fn query_terms_drop_stopwords() {
         assert_eq!(query_terms("How do I tell if a score is real?"), vec!["tell", "score", "real"]);
         assert_eq!(query_terms("the"), vec!["the"]);
+    }
+
+    #[test]
+    fn json_escapes_quotes_backslashes_and_controls() {
+        assert_eq!(json("a \"b\" \\ c\nd"), r#""a \"b\" \\ c\u000ad""#);
     }
 
     #[test]
