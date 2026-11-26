@@ -8,7 +8,7 @@ mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -209,7 +209,7 @@ fn main() -> Result<()> {
         if cli.paths {
             println!("{}:{}", cli.root.join(&row.path).display(), row.line);
         } else {
-            print_hit(shown, &row, &terms, color);
+            print_hit(shown, &row, &cli.root, &terms, color);
         }
         if shown >= cli.num {
             break;
@@ -314,20 +314,43 @@ fn highlight(text: &str, stems: &[String]) -> String {
         .join(" ")
 }
 
-fn print_hit(rank: usize, row: &store::ChunkRow, terms: &[String], color: bool) {
+/// An OSC 8 terminal hyperlink from `text` to a local file or folder.
+fn link(target: &Path, text: &str) -> String {
+    let mut url = String::from("file://");
+    for b in target.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+}
+
+fn print_hit(rank: usize, row: &store::ChunkRow, root: &Path, terms: &[String], color: bool) {
     let stems: Vec<String> = terms.iter().map(|t| stem(t)).collect();
     let location = if row.heading.is_empty() {
         row.title.clone()
     } else {
         format!("{} › {}", row.title, row.heading)
     };
-    let path = format!("{}:{}", row.path, row.line);
     if color {
+        // Cmd-click in iTerm2: the folder part opens the topic folder in
+        // Finder, the file name opens the document.
+        let file = root.join(&row.path);
+        let (dir, name) = match row.path.rsplit_once('/') {
+            Some((dir, name)) => (format!("{dir}/"), name),
+            None => (String::new(), row.path.as_str()),
+        };
+        let dir_link = match file.parent() {
+            Some(parent) if !dir.is_empty() => link(parent, &dir),
+            _ => String::new(),
+        };
         println!("\x1b[1m{rank:>2}  {location}\x1b[0m");
-        println!("    \x1b[36m{path}\x1b[0m");
+        println!("    \x1b[36m{dir_link}{}:{}\x1b[0m", link(&file, name), row.line);
     } else {
         println!("{rank:>2}  {location}");
-        println!("    {path}");
+        println!("    {}:{}", row.path, row.line);
     }
     for line in snippet(&row.body, terms) {
         if color {
