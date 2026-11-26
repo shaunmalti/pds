@@ -1,0 +1,366 @@
+//! pds: hybrid search over a folder of Markdown notes.
+//!
+//! Keyword search (SQLite FTS5, BM25) and meaning search (BGE-small
+//! embeddings) are run separately and merged with reciprocal rank fusion.
+
+mod chunk;
+mod store;
+
+use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use clap::Parser;
+use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+
+use store::Store;
+
+const MODEL: EmbeddingModel = EmbeddingModel::BGESmallENV15;
+const MODEL_ID: &str = "bge-small-en-v1.5";
+/// BGE v1.5 expects this instruction on queries (not on passages).
+const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
+/// Inputs are truncated to this many tokens; chunks are sized to fit.
+const MAX_TOKENS: usize = 256;
+/// Padded tokens per embedding batch (batch size × longest input).
+const BATCH_TOKENS: usize = 512;
+/// Candidates taken from each ranker before fusion.
+const CANDIDATES: usize = 50;
+/// Reciprocal rank fusion constant.
+const RRF_K: f64 = 60.0;
+/// At most this many results from one document.
+const PER_DOC: usize = 2;
+
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how", "i",
+    "if", "in", "is", "it", "me", "my", "of", "on", "or", "should", "the", "to", "what", "when",
+    "where", "which", "why", "with", "you",
+];
+
+#[derive(Parser)]
+#[command(version, about = "Hybrid keyword + meaning search over your personal docs")]
+struct Cli {
+    /// What to search for
+    query: Vec<String>,
+    /// Number of results
+    #[arg(short, long, default_value_t = 8)]
+    num: usize,
+    /// Keyword (BM25) search only; instant, never loads the model
+    #[arg(short, long, conflicts_with = "sem")]
+    lex: bool,
+    /// Meaning (embedding) search only
+    #[arg(short, long)]
+    sem: bool,
+    /// Print only absolute `path:line` per result, for editors and fzf
+    #[arg(short, long)]
+    paths: bool,
+    /// Sync the index and embed any new chunks, then exit
+    #[arg(long)]
+    index: bool,
+    /// Drop and rebuild the whole index
+    #[arg(long)]
+    rebuild: bool,
+    /// No progress output
+    #[arg(short, long)]
+    quiet: bool,
+    /// Folder of Markdown files to search
+    #[arg(long, env = "PDS_ROOT", default_value_os_t = home().join("Repos/personal_docs"))]
+    root: PathBuf,
+    /// Index location
+    #[arg(long, env = "PDS_DB", default_value_os_t = home().join(".cache/pds/index.db"))]
+    db: PathBuf,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Loads the embedding model on first use, so keyword-only runs stay instant.
+struct Embedder {
+    model: Option<TextEmbedding>,
+    quiet: bool,
+}
+
+impl Embedder {
+    fn get(&mut self) -> Result<&mut TextEmbedding> {
+        if self.model.is_none() {
+            let opts = TextInitOptions::new(MODEL)
+                .with_max_length(MAX_TOKENS)
+                .with_cache_dir(home().join(".cache/pds/models"))
+                .with_show_download_progress(!self.quiet && std::io::stderr().is_terminal());
+            self.model = Some(TextEmbedding::try_new(opts)?);
+        }
+        Ok(self.model.as_mut().unwrap())
+    }
+
+    /// Token count after truncation, used to size batches.
+    fn tokens(&mut self, text: &str) -> Result<usize> {
+        let enc = self.get()?.tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
+        Ok(enc.len())
+    }
+
+    /// Embed `texts` as a single batch, returning unit-length vectors.
+    fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let mut vecs = self.get()?.embed(texts, Some(texts.len().max(1)))?;
+        for v in &mut vecs {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            v.iter_mut().for_each(|x| *x /= norm);
+        }
+        Ok(vecs)
+    }
+}
+
+fn embed_pending(store: &mut Store, embedder: &mut Embedder, quiet: bool) -> Result<usize> {
+    let pending = store.pending_embeddings()?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    if !quiet {
+        eprintln!("pds: embedding {} chunks…", pending.len());
+    }
+    // Sort by token count so each batch pads little, then cap the padded
+    // tokens per batch. Peak memory grows steeply with batch × length (one
+    // 32 × 512 batch needs tens of GB), so this bound is what keeps it near 1 GB.
+    let mut sized: Vec<(usize, i64, String)> = Vec::with_capacity(pending.len());
+    for (id, text) in pending {
+        sized.push((embedder.tokens(&text)?, id, text));
+    }
+    sized.sort_by_key(|(n, _, _)| *n);
+    let total = sized.len();
+    let mut start = 0;
+    while start < total {
+        let mut end = start + 1;
+        while end < total && (end - start + 1) * sized[end].0 <= BATCH_TOKENS {
+            end += 1;
+        }
+        let texts: Vec<String> = sized[start..end].iter().map(|(_, _, t)| t.clone()).collect();
+        let vecs = embedder.embed(&texts)?;
+        let items: Vec<(i64, Vec<f32>)> = sized[start..end].iter().map(|(_, id, _)| *id).zip(vecs).collect();
+        store.save_embeddings(&items)?;
+        start = end;
+    }
+    Ok(total)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if !cli.root.is_dir() {
+        bail!("{} is not a directory (set PDS_ROOT or --root)", cli.root.display());
+    }
+    let mut store = Store::open(&cli.db, MODEL_ID)?;
+    if cli.rebuild {
+        store.reset()?;
+        store = Store::open(&cli.db, MODEL_ID)?;
+    }
+    let report = store.sync(&cli.root)?;
+    if report.changed() && !cli.quiet {
+        eprintln!(
+            "pds: indexed {} new, {} changed, {} removed",
+            report.added, report.updated, report.removed
+        );
+    }
+    let mut embedder = Embedder { model: None, quiet: cli.quiet };
+    let query = cli.query.join(" ");
+
+    if cli.index || cli.rebuild || query.trim().is_empty() {
+        embed_pending(&mut store, &mut embedder, cli.quiet)?;
+        if !cli.quiet {
+            let (files, chunks, embedded) = store.stats()?;
+            eprintln!(
+                "pds: {files} files, {chunks} chunks ({embedded} embedded) from {}",
+                cli.root.display()
+            );
+            if query.trim().is_empty() && !cli.index && !cli.rebuild {
+                eprintln!("usage: pds <query>   (pds --help for options)");
+            }
+        }
+        return Ok(());
+    }
+
+    let terms = query_terms(&query);
+    let mut rankings: Vec<Vec<i64>> = Vec::new();
+    if !cli.sem && !terms.is_empty() {
+        let fts = terms.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR ");
+        rankings.push(store.lexical(&fts, CANDIDATES)?);
+    }
+    if !cli.lex {
+        embed_pending(&mut store, &mut embedder, cli.quiet)?;
+        let q = embedder.embed(&[format!("{QUERY_PREFIX}{query}")])?;
+        rankings.push(store.dense(&q[0], CANDIDATES)?);
+    }
+
+    let hits = fuse(&rankings);
+    let mut per_doc: HashMap<String, usize> = HashMap::new();
+    let mut sections: HashSet<(String, String)> = HashSet::new();
+    let mut shown = 0;
+    let color = !cli.paths && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    for id in hits {
+        let row = store.chunk(id)?;
+        // Overlapping windows of one long section count once.
+        if !sections.insert((row.path.clone(), row.heading.clone())) {
+            continue;
+        }
+        let seen = per_doc.entry(row.path.clone()).or_default();
+        if *seen >= PER_DOC {
+            continue;
+        }
+        *seen += 1;
+        shown += 1;
+        if cli.paths {
+            println!("{}:{}", cli.root.join(&row.path).display(), row.line);
+        } else {
+            print_hit(shown, &row, &terms, color);
+        }
+        if shown >= cli.num {
+            break;
+        }
+    }
+    if shown == 0 && !cli.quiet {
+        eprintln!("pds: no matches");
+    }
+    Ok(())
+}
+
+/// Lower-cased alphanumeric words, minus stopwords (unless that leaves nothing).
+fn query_terms(query: &str) -> Vec<String> {
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let content: Vec<String> = words
+        .iter()
+        .filter(|w| !STOPWORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    let mut out = if content.is_empty() { words } else { content };
+    out.dedup();
+    out
+}
+
+/// Reciprocal rank fusion: score(d) = Σ_r 1 / (k + rank_r(d)), ranks from 1.
+fn fuse(rankings: &[Vec<i64>]) -> Vec<i64> {
+    let mut scores: HashMap<i64, f64> = HashMap::new();
+    for ranking in rankings {
+        for (i, id) in ranking.iter().enumerate() {
+            *scores.entry(*id).or_default() += 1.0 / (RRF_K + i as f64 + 1.0);
+        }
+    }
+    let mut ids: Vec<(i64, f64)> = scores.into_iter().collect();
+    ids.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ids.into_iter().map(|(id, _)| id).collect()
+}
+
+/// A rough stem for highlighting: the first five characters of a term, so
+/// "fusion" also lights up "fused" and "fuse".
+fn stem(term: &str) -> String {
+    term.chars().take(5).collect()
+}
+
+fn line_hits(line: &str, stems: &[String]) -> usize {
+    let lower = line.to_lowercase();
+    stems.iter().filter(|s| lower.contains(s.as_str())).count()
+}
+
+/// The two lines with the most query terms, in document order.
+fn snippet(body: &str, terms: &[String]) -> Vec<String> {
+    let stems: Vec<String> = terms.iter().map(|t| stem(t)).collect();
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```") && *l != "$$")
+        .collect();
+    let mut ranked: Vec<(usize, usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, line_hits(l, &stems)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut pick: Vec<usize> = ranked.iter().take(2).map(|(i, _)| *i).collect();
+    pick.sort();
+    pick.into_iter().map(|i| clip(lines[i], &stems, 150)).collect()
+}
+
+/// Shorten a line to about `width` characters, centred on the first hit.
+fn clip(line: &str, stems: &[String], width: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= width {
+        return line.to_string();
+    }
+    let lower = line.to_lowercase();
+    let hit_byte = stems.iter().filter_map(|s| lower.find(s.as_str())).min().unwrap_or(0);
+    let hit = lower[..hit_byte.min(lower.len())].chars().count();
+    let start = hit.saturating_sub(width / 3).min(chars.len() - width);
+    let mut out: String = chars[start..start + width].iter().collect();
+    if start > 0 {
+        out = format!("…{out}");
+    }
+    if start + width < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn highlight(text: &str, stems: &[String]) -> String {
+    text.split(' ')
+        .map(|w| {
+            if line_hits(w, stems) > 0 {
+                format!("\x1b[1;33m{w}\x1b[0m")
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print_hit(rank: usize, row: &store::ChunkRow, terms: &[String], color: bool) {
+    let stems: Vec<String> = terms.iter().map(|t| stem(t)).collect();
+    let location = if row.heading.is_empty() {
+        row.title.clone()
+    } else {
+        format!("{} › {}", row.title, row.heading)
+    };
+    let path = format!("{}:{}", row.path, row.line);
+    if color {
+        println!("\x1b[1m{rank:>2}  {location}\x1b[0m");
+        println!("    \x1b[36m{path}\x1b[0m");
+    } else {
+        println!("{rank:>2}  {location}");
+        println!("    {path}");
+    }
+    for line in snippet(&row.body, terms) {
+        if color {
+            println!("    \x1b[2m│\x1b[0m {}", highlight(&line, &stems));
+        } else {
+            println!("    │ {line}");
+        }
+    }
+    println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrf_matches_primer_worked_example() {
+        // BM25: A, B, C. Dense: C, A, D. Expected fused order: A, C, B, D.
+        let (a, b, c, d) = (1, 2, 3, 4);
+        assert_eq!(fuse(&[vec![a, b, c], vec![c, a, d]]), vec![a, c, b, d]);
+    }
+
+    #[test]
+    fn query_terms_drop_stopwords() {
+        assert_eq!(query_terms("How do I tell if a score is real?"), vec!["tell", "score", "real"]);
+        assert_eq!(query_terms("the"), vec!["the"]);
+    }
+
+    #[test]
+    fn clip_centres_on_hit() {
+        let line = format!("{} needle {}", "x".repeat(200), "y".repeat(200));
+        let out = clip(&line, &["needl".to_string()], 60);
+        assert!(out.contains("needle"));
+        assert!(out.starts_with('…') && out.ends_with('…'));
+    }
+}

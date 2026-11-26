@@ -1,0 +1,282 @@
+//! SQLite index: chunk text, an FTS5 table for BM25, and embedding vectors.
+//!
+//! Sync is incremental: files are compared by mtime and size, changed files
+//! are re-chunked, and chunks without a vector are embedded the next time the
+//! model is loaded. Keyword search therefore never has to wait for the model.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use walkdir::WalkDir;
+
+use crate::chunk::chunk_markdown;
+
+/// Bump when the schema or chunking changes, to force a rebuild.
+const SCHEMA_VERSION: &str = "2";
+
+pub struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Default)]
+pub struct SyncReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+}
+
+impl SyncReport {
+    pub fn changed(&self) -> bool {
+        self.added + self.updated + self.removed > 0
+    }
+}
+
+pub struct ChunkRow {
+    pub path: String,
+    pub title: String,
+    pub heading: String,
+    pub line: usize,
+    pub body: String,
+}
+
+impl Store {
+    pub fn open(path: &Path, model_id: &str) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let store = Store { conn };
+        let want = format!("{SCHEMA_VERSION}:{model_id}");
+        if store.meta("version")?.as_deref() != Some(want.as_str()) {
+            store.reset()?;
+            store.set_meta("version", &want)?;
+        }
+        Ok(store)
+    }
+
+    pub fn reset(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS meta;
+             DROP TABLE IF EXISTS files;
+             DROP TABLE IF EXISTS chunks;
+             DROP TABLE IF EXISTS chunks_fts;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files (path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL);
+             CREATE TABLE chunks (
+                 id INTEGER PRIMARY KEY,
+                 path TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 heading TEXT NOT NULL,
+                 line INTEGER NOT NULL,
+                 body TEXT NOT NULL,
+                 emb BLOB
+             );
+             CREATE INDEX chunks_path ON chunks(path);
+             CREATE VIRTUAL TABLE chunks_fts USING fts5(title, heading, body, tokenize = 'porter unicode61');",
+        )?;
+        Ok(())
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'meta'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Bring chunk text in line with the Markdown files under `root`.
+    pub fn sync(&mut self, root: &Path) -> Result<SyncReport> {
+        let on_disk = scan(root)?;
+        let indexed: HashMap<String, (i64, i64)> = {
+            let mut stmt = self.conn.prepare("SELECT path, mtime, size FROM files")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut report = SyncReport::default();
+        let tx = self.conn.transaction()?;
+        for (rel, stamp) in &on_disk {
+            match indexed.get(rel) {
+                Some(old) if old == stamp => continue,
+                Some(_) => report.updated += 1,
+                None => report.added += 1,
+            }
+            delete_file(&tx, rel)?;
+            let text = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
+            let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel);
+            let doc = chunk_markdown(&text, stem);
+            for c in &doc.chunks {
+                tx.execute(
+                    "INSERT INTO chunks (path, title, heading, line, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![rel, doc.title, c.heading, c.line as i64, c.body],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks_fts (rowid, title, heading, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![tx.last_insert_rowid(), doc.title, c.heading, c.body],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO files (path, mtime, size) VALUES (?1, ?2, ?3)",
+                params![rel, stamp.0, stamp.1],
+            )?;
+        }
+        for rel in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
+            delete_file(&tx, rel)?;
+            tx.execute("DELETE FROM files WHERE path = ?1", [rel])?;
+            report.removed += 1;
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Chunks still waiting for an embedding, as (id, text to embed).
+    pub fn pending_embeddings(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title, heading, body FROM chunks WHERE emb IS NULL")?;
+        let rows = stmt.query_map([], |r| {
+            let (title, heading, body): (String, String, String) = (r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok((r.get(0)?, embed_text(&title, &heading, &body)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_embeddings(&mut self, items: &[(i64, Vec<f32>)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE chunks SET emb = ?2 WHERE id = ?1")?;
+            for (id, v) in items {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                stmt.execute(params![id, bytes])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// BM25 over title, heading and body. Returns chunk ids, best first.
+    pub fn lexical(&self, fts_query: &str, limit: usize) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1
+             ORDER BY bm25(chunks_fts, 2.0, 3.0, 1.0) LIMIT ?2",
+        )?;
+        let ids = stmt.query_map(params![fts_query, limit as i64], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Brute-force cosine similarity. Vectors are stored unit-length, so a dot
+    /// product is enough. A few thousand 384-d vectors take well under a millisecond.
+    pub fn dense(&self, query: &[f32], limit: usize) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT id, emb FROM chunks WHERE emb IS NOT NULL")?;
+        let mut scored: Vec<(i64, f32)> = stmt
+            .query_map([], |r| {
+                let id: i64 = r.get(0)?;
+                let bytes: Vec<u8> = r.get(1)?;
+                let dot = bytes
+                    .chunks_exact(4)
+                    .zip(query)
+                    .map(|(b, q)| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * q)
+                    .sum();
+                Ok((id, dot))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(scored.into_iter().take(limit).map(|(id, _)| id).collect())
+    }
+
+    pub fn chunk(&self, id: i64) -> Result<ChunkRow> {
+        Ok(self.conn.query_row(
+            "SELECT path, title, heading, line, body FROM chunks WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(ChunkRow {
+                    path: r.get(0)?,
+                    title: r.get(1)?,
+                    heading: r.get(2)?,
+                    line: r.get::<_, i64>(3)? as usize,
+                    body: r.get(4)?,
+                })
+            },
+        )?)
+    }
+
+    /// (files, chunks, chunks with embeddings)
+    pub fn stats(&self) -> Result<(i64, i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT count(*) FROM files), count(*), count(emb) FROM chunks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+}
+
+/// The text a chunk is embedded as. Prefixing the title and heading gives
+/// short sections enough context to embed meaningfully.
+fn embed_text(title: &str, heading: &str, body: &str) -> String {
+    if heading.is_empty() {
+        format!("{title}\n\n{body}")
+    } else {
+        format!("{title} › {heading}\n\n{body}")
+    }
+}
+
+fn delete_file(tx: &rusqlite::Transaction, rel: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE path = ?1)",
+        [rel],
+    )?;
+    tx.execute("DELETE FROM chunks WHERE path = ?1", [rel])?;
+    Ok(())
+}
+
+/// Markdown files under `root` as relative path → (mtime ns, size). Skips
+/// hidden directories and the top-level README, which is only an index of links.
+fn scan(root: &Path) -> Result<HashMap<String, (i64, i64)>> {
+    let mut out = HashMap::new();
+    let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
+        e.depth() == 0 || !e.file_name().to_str().is_some_and(|n| n.starts_with('.'))
+    });
+    for entry in walker {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type().is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let rel: PathBuf = path.strip_prefix(root)?.to_path_buf();
+        if rel == Path::new("README.md") {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        let mtime = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        out.insert(rel.to_string_lossy().into_owned(), (mtime, meta.len() as i64));
+    }
+    Ok(out)
+}

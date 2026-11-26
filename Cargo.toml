@@ -1,0 +1,15 @@
+[package]
+name = "pds"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fastembed = { version = "7.8.0", default-features = false, features = ["onnx", "ort-download-binaries-native-tls", "hf-hub-native-tls", "onig"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+walkdir = "2.5.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
