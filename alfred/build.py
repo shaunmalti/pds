@@ -20,11 +20,17 @@ SEARCH = 'exec "$HOME/.cargo/bin/pds" --alfred -q -n 12 -- "$1"'
 OPEN_SCRIPT = """\
 if [ -d "$1" ]; then
   open "$1"
-elif [ -x /opt/homebrew/bin/code ]; then
-  /opt/homebrew/bin/code -g "$1"
-else
-  open "${1%:*}"
+  exit
 fi
+# The app's own CLI first: Homebrew's `code-cli` formula also installs a
+# `code`, but that one cannot open files in the desktop app.
+for code in "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" \\
+    /usr/local/bin/code /opt/homebrew/bin/code; do
+  if [ -x "$code" ] && "$code" -g "$1"; then
+    exit
+  fi
+done
+open "${1%:*}"
 """
 
 workflow = {
