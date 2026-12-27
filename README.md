@@ -99,6 +99,30 @@ comes back. If it's gone for good, use `pds --remove <folder>`.
 Hidden folders and `node_modules`, `target`, `vendor`, `venv` and
 `site-packages` are always skipped.
 
+## How indexing works
+
+pds has no default folders, so it starts with the first one you add. After
+that, it keeps itself up to date.
+
+**When you add a folder**, pds:
+
+1. Finds every `.md` file in it and its subfolders.
+2. Splits each note into sections and adds them to the keyword index.
+3. Downloads the search model, the first time only.
+4. Processes each section so it can be found by meaning. This is the slow part.
+   If you stop it, it carries on from there next time.
+
+**Each time you search**, pds:
+
+1. Checks your folders for new, edited, moved or deleted notes.
+2. Updates the index for those notes only.
+3. Shows the results.
+
+So the first search after adding a lot of notes takes longer. `pds -l` skips the
+slow part, and new notes still show up in it straight away.
+
+Nothing runs in the background. To update without searching, run `pds --index`.
+
 ## Optional extras
 
 ### Open results in your editor
