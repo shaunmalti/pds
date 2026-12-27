@@ -1,11 +1,17 @@
-# pds
+# pds (personal docs search)
 
 [![CI](https://github.com/shaunmalti/pds/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shaunmalti/pds/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/shaunmalti/pds)](https://github.com/shaunmalti/pds/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Platforms: macOS (Apple silicon) and Linux](https://img.shields.io/badge/platforms-macOS%20(Apple%20silicon)%20%7C%20Linux-lightgrey)
 
-Search your Markdown notes from the terminal, by keyword **and** by meaning.
+pds is a command-line tool for searching your own documents: the notes, guides
+and write-ups you keep as Markdown (`.md`) files on your computer. Type a few
+keywords or ask a question, and it finds the sections that match, by keyword
+**and** by meaning.
+
+It's for when you've written something down, or had an AI assistant write it for
+you, and can't remember which file it's in or how it was worded.
 
 ```
 $ pds how often should I change my passwords
@@ -22,22 +28,22 @@ its search model (about 130 MB).
 
 ## Quick start
 
-**1. Check you have what you need**
+**1. Install pds**
 
-- A Mac with Apple silicon, or Linux. Intel Macs and Windows are not supported.
-- [Rust](https://rustup.rs), to build pds.
-- A C/C++ compiler. On a Mac: `xcode-select --install`. On Debian or Ubuntu:
-  `sudo apt install build-essential pkg-config libssl-dev`.
-
-**2. Install pds**
+With [Homebrew](https://brew.sh):
 
 ```
-git clone https://github.com/shaunmalti/pds.git
-cd pds
-cargo install --path .
+brew install shaunmalti/tap-pds/pds
 ```
 
-**3. Tell it where your notes are**
+This works on Macs with Apple silicon (macOS 13.4 or later) and on Linux (glibc
+2.38 or later, such as Ubuntu 24.04). Intel Macs and Windows are not supported.
+
+You can also download it from the
+[releases page](https://github.com/shaunmalti/pds/releases/latest), or
+[build it from source](#building-from-source).
+
+**2. Tell it where your notes are**
 
 ```
 pds --add ~/notes
@@ -48,7 +54,7 @@ subfolder. You can name several folders at once, or go to a folder and run
 `pds --add` with no name. The first time
 takes a few minutes if you have hundreds of notes.
 
-**4. Search**
+**3. Search**
 
 ```
 pds how do I rotate a key
@@ -129,12 +135,14 @@ open a terminal.
 
 ### Open results in your editor
 
-Add this line to `~/.zshrc` or `~/.bashrc`, with the path to your copy of this
-repo, then open a new terminal:
+Add this line to `~/.zshrc` or `~/.bashrc`, then open a new terminal:
 
 ```
-source /path/to/pds/shell/pds.sh
+source "$(brew --prefix)/opt/pds/share/pds/pds.sh"
 ```
+
+If you didn't use Homebrew, give the path to `pds.sh` instead. It's in the
+release download, and in `shell/` in this repo.
 
 You get two more commands, and the index updates in the background whenever
 you open a terminal:
@@ -148,9 +156,11 @@ They use the editor in `$VISUAL` or `$EDITOR`, or VS Code if neither is set.
 
 ### Search from Alfred (Mac)
 
-This needs Alfred's paid Powerpack. From this repo, run:
+This needs Alfred's paid Powerpack. Run:
 
 ```
+git clone https://github.com/shaunmalti/pds.git
+cd pds
 python3 alfred/build.py && open alfred/pds.alfredworkflow
 ```
 
@@ -186,7 +196,19 @@ has to index them again next time.
 pds --root ~/other-notes --db /tmp/other.db <query>
 ```
 
-## Development
+## Building from source
+
+You need [Rust](https://rustup.rs) and a C/C++ compiler. On a Mac, run
+`xcode-select --install`. On Debian or Ubuntu, run
+`sudo apt install build-essential pkg-config libssl-dev`.
+
+```
+git clone https://github.com/shaunmalti/pds.git
+cd pds
+cargo install --path .
+```
+
+To check a change:
 
 ```
 cargo test
