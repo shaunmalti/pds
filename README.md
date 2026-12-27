@@ -1,66 +1,78 @@
 # pds
 
-Search your Markdown notes from the terminal, by keyword and by meaning. Point
-it at any folders of `.md` files: SQLite FTS5 (BM25) finds keywords,
-BGE-small-en-v1.5 embeddings find meaning, and reciprocal rank fusion merges
-the two. Results point at the section and line. Everything runs locally; the
-only download is the embedding model, on first use. The model is English-only,
-so for notes in other languages keyword search (`-l`) works best.
+Search your Markdown notes from the terminal, by keyword **and** by meaning.
 
-## Install
+```
+$ pds how often should I change my passwords
+ 1  Keys › Rotation
+    keys.md:4
+    │ Replace credentials every ninety days.
+```
 
-You need [Rust](https://rustup.rs) and, on macOS, the Xcode command line tools
-(`xcode-select --install`). pds is developed on macOS; Linux is untested, and
-Windows is not supported.
+That note shares no words with the question; pds found it by meaning. Each
+result shows the section it came from, the file and line, and a snippet.
+
+Your notes never leave your computer. pds only goes online once, to download
+its search model (about 130 MB).
+
+## Quick start
+
+**1. Check you have what you need**
+
+- A Mac with Apple silicon, or Linux. Intel Macs and Windows are not supported.
+- [Rust](https://rustup.rs), to build pds.
+- A C/C++ compiler. On a Mac: `xcode-select --install`. On Debian or Ubuntu:
+  `sudo apt install build-essential pkg-config libssl-dev`.
+
+**2. Install pds**
 
 ```
 git clone https://github.com/shaunmalti/pds.git
 cd pds
 cargo install --path .
-pds --add-root ~/notes      # any folder of Markdown files
+```
+
+**3. Tell it where your notes are**
+
+```
+pds --add-root ~/notes
+```
+
+This reads every `.md` file in the folder and its subfolders. The first time
+takes a few minutes if you have hundreds of notes.
+
+**4. Search**
+
+```
 pds how do I rotate a key
 ```
 
-For `pdo`, `pdi` and background indexing whenever a shell starts, source
-`shell/pds.sh` from `~/.zshrc` or `~/.bashrc`:
+New and edited notes are picked up automatically the next time you search.
 
-```
-source /path/to/pds/shell/pds.sh
-```
+## Commands
 
-## Usage
+| Command | What it does |
+| --- | --- |
+| `pds <query>` | Search by keyword and meaning together |
+| `pds -l <query>` | Keywords only: instant, and best for exact terms |
+| `pds -s <query>` | Meaning only |
+| `pds -n 20 <query>` | Show 20 results instead of 8 |
+| `pds -p <query>` | Print just `path:line`, for use in scripts |
+| `pds --add-root <folder>` | Add a folder of notes |
+| `pds --index` | Update the index now, without searching |
+| `pds --rebuild` | Delete the index and build it again |
 
-```
-pds <query>        hybrid search
-pds -l <query>     keyword only (instant, no model load)
-pds -s <query>     meaning only
-pds -p <query>     print path:line only
-pds --index        sync and embed changed files
-pds --add-root <folder>   add a folder and index it
-pds --rebuild      rebuild from scratch
-pdo <query>        open top hit in $VISUAL / $EDITOR, or VS Code
-pdi <query>        pick a hit with fzf (if installed)
-```
+`pds --help` lists every option.
 
-In a terminal, each result's path is a clickable link (OSC 8; Cmd-click in
-iTerm2): the folder part opens the containing folder, the file name opens the file.
+The model understands English. For notes in other languages, use `pds -l`.
 
-`PDS_DB` overrides the index location (default `~/.cache/pds/index.db`; the
-model is cached in `~/.cache/pds/models`).
+In terminals that support links, such as iTerm2, Cmd-click a file name to open
+the note, or its folder name to open the folder.
 
-## Alfred (macOS, optional)
+## Choosing folders
 
-Needs the Powerpack: `python3 alfred/build.py && open
-alfred/pds.alfredworkflow`, then type `pd <query>`. Enter opens the section in
-VS Code at its line (or the default app without it), Cmd+Enter opens the folder, Shift previews. `pdindex`
-runs `pds --index` in the background and shows its progress in the Alfred bar,
-with a notification at the end if anything was embedded.
-
-## Folders
-
-The folders to index are listed in `~/.config/pds/roots`, one per line;
-`pds --add-root <folder>` appends one and indexes it. A line starting with `!`
-is a file or folder to skip:
+Your folders are listed in `~/.config/pds/roots`, one per line. Edit it to
+remove a folder, or start a line with `!` to skip a file or subfolder:
 
 ```
 ~/notes
@@ -68,22 +80,77 @@ is a file or folder to skip:
 !~/work/wiki/archive
 ```
 
-Hidden folders and dependency folders (`node_modules`, `target`, `vendor`, `venv`,
-`site-packages`) are always skipped. To remove a folder, delete its line; the
-next run drops its chunks.
+Hidden folders and `node_modules`, `target`, `vendor`, `venv` and
+`site-packages` are always skipped.
 
-`--root <folder>` (repeatable) or `PDS_ROOT` (colon-separated) replace the
-list for one run. Pair them with `--db`, since syncing an index against a
-different set of folders removes whatever is no longer under them.
+## Optional extras
 
-## Memory
+### Open results in your editor
 
-ONNX Runtime's peak memory grows steeply with batch × sequence length (on an
-M4 Pro: 1×512 tokens ≈ 1.5 GB, 2×512 ≈ 2.4 GB; 32×512 runs to tens of GB).
-Inputs are therefore truncated to 256 tokens, chunks are ~180 words, and each
-embedding batch is capped at 512 padded tokens. Measured: full index of 124
-files / 4,384 chunks in 2 m 42 s at 1.7 GB peak; a hybrid search takes ~0.6 s
-and ~640 MB, almost all of it loading the model.
+Add this line to `~/.zshrc` or `~/.bashrc`, with the path to your copy of this
+repo, then open a new terminal:
+
+```
+source /path/to/pds/shell/pds.sh
+```
+
+You get two more commands, and the index updates in the background whenever
+you open a terminal:
+
+| Command | What it does |
+| --- | --- |
+| `pdo <query>` | Open the top result at the right line |
+| `pdi <query>` | Choose from a list with a preview (needs [fzf](https://github.com/junegunn/fzf)) |
+
+They use the editor in `$VISUAL` or `$EDITOR`, or VS Code if neither is set.
+
+### Search from Alfred (Mac)
+
+This needs Alfred's paid Powerpack. From this repo, run:
+
+```
+python3 alfred/build.py && open alfred/pds.alfredworkflow
+```
+
+Then, in Alfred:
+
+- `pd <query>` searches. Enter opens the note in VS Code (or your default app),
+  Cmd+Enter opens its folder, and Shift previews it.
+- `pdindex` updates the index and shows its progress.
+
+## How it works
+
+pds splits each note into sections and searches them in two ways: by keyword,
+with SQLite's full-text search (BM25), and by meaning, with the
+BGE-small-en-v1.5 embedding model. It then merges the two lists with reciprocal
+rank fusion, so sections that rank well in both come first.
+
+- **Files:** the index is `~/.cache/pds/index.db` and the model is in
+  `~/.cache/pds/models`. Both are safe to delete; pds makes them again.
+- **Speed:** on an M4 Pro, indexing 124 files took under 3 minutes, and a
+  search takes about 0.6 seconds.
+- **Memory:** about 1.7 GB at most while indexing, and 640 MB for a search. To
+  keep it that low, sections are split into pieces of about 180 words and
+  embedded in small batches.
+
+### Using a separate index
+
+`--root <folder>` (repeatable), or `PDS_ROOT` with folders separated by colons,
+replaces your folder list for one run. **Always pair it with `--db <file>` or
+`PDS_DB`**: otherwise pds removes your usual folders from your main index and
+has to index them again next time.
+
+```
+pds --root ~/other-notes --db /tmp/other.db <query>
+```
+
+## Development
+
+```
+cargo test
+cargo build --release
+bash tests/smoke.sh target/release/pds    # indexes and searches real files
+```
 
 ## License
 
