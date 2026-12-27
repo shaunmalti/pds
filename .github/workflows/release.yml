@@ -1,0 +1,81 @@
+# Pushing a tag such as v0.1.0 builds pds for each platform and publishes a
+# GitHub release. Running it by hand from the Actions tab builds and tests the
+# same files but publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # The oldest macOS that the bundled ONNX Runtime supports.
+      MACOSX_DEPLOYMENT_TARGET: "13.4"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the tag matches the version in Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "name=pds-v$version-${{ matrix.target }}" >>"$GITHUB_OUTPUT"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # No build cache: released files are always built from scratch.
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          mkdir -p "dist/$NAME"
+          cp target/release/pds shell/pds.sh README.md LICENSE "dist/$NAME/"
+          tar -C dist -czf "$NAME.tar.gz" "$NAME"
+      - name: Test the packaged program
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          mkdir unpacked
+          tar -C unpacked -xzf "$NAME.tar.gz"
+          "unpacked/$NAME/pds" --version
+          bash tests/smoke.sh "unpacked/$NAME/pds"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: ${{ steps.version.outputs.name }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum pds-*.tar.gz | tee SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" pds-*.tar.gz SHA256SUMS --verify-tag --generate-notes
