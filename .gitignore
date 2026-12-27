@@ -1,3 +1,4 @@
 /target
 *.alfredworkflow
 .DS_Store
+/THIRD-PARTY-LICENSES.txt

@@ -1,5 +1,10 @@
 # pds
 
+[![CI](https://github.com/shaunmalti/pds/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shaunmalti/pds/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/shaunmalti/pds)](https://github.com/shaunmalti/pds/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Platforms: macOS (Apple silicon) and Linux](https://img.shields.io/badge/platforms-macOS%20(Apple%20silicon)%20%7C%20Linux-lightgrey)
+
 Search your Markdown notes from the terminal, by keyword **and** by meaning.
 
 ```
@@ -165,4 +170,5 @@ bash tests/smoke.sh target/release/pds    # indexes and searches real files
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Release downloads also include `THIRD-PARTY-LICENSES.txt`, with
+the licenses of the software built into pds.
