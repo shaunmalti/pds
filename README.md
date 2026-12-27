@@ -121,7 +121,9 @@ that, it keeps itself up to date.
 So the first search after adding a lot of notes takes longer. `pds -l` skips the
 slow part, and new notes still show up in it straight away.
 
-Nothing runs in the background. To update without searching, run `pds --index`.
+pds doesn't watch your folders in the background. To update without searching,
+run `pds --index`, or set up the shell helpers below, which do it whenever you
+open a terminal.
 
 ## Optional extras
 
