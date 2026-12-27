@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      # Release, because its link step differs from debug's (see build.rs).
+      - run: cargo build --release --locked
+      - name: Check the shell helpers and Alfred script
+        run: |
+          bash -n shell/pds.sh
+          python3 alfred/build.py
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pds/models
+          key: model-bge-small-en-v1.5
+      - name: Index and search real files
+        run: bash tests/smoke.sh target/release/pds
