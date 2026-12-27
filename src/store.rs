@@ -4,7 +4,9 @@
 //! are re-chunked, and chunks without a vector are embedded the next time the
 //! model is loaded. Keyword search therefore never has to wait for the model.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -26,6 +28,8 @@ pub struct SyncReport {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    /// Folders that could not be opened, and so were left out.
+    pub unreadable: Vec<PathBuf>,
 }
 
 impl SyncReport {
@@ -110,10 +114,13 @@ impl Store {
 
     /// Bring chunk text in line with the Markdown files under `roots`.
     /// Files are keyed by absolute path, so overlapping roots count once.
-    pub fn sync(&mut self, roots: &[PathBuf], excludes: &[PathBuf]) -> Result<SyncReport> {
+    /// What is indexed from `missing` or unreadable folders is kept, so they
+    /// need no re-embedding when they come back.
+    pub fn sync(&mut self, roots: &[PathBuf], excludes: &[PathBuf], missing: &[PathBuf]) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
         let mut on_disk = HashMap::new();
         for root in roots {
-            scan(root, excludes, &mut on_disk)?;
+            scan(root, excludes, &mut on_disk, &mut report.unreadable)?;
         }
         let indexed: HashMap<String, (i64, i64)> = {
             let mut stmt = self.conn.prepare("SELECT path, mtime, size FROM files")?;
@@ -121,7 +128,6 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?
         };
 
-        let mut report = SyncReport::default();
         let tx = self.conn.transaction()?;
         for (path, stamp) in &on_disk {
             match indexed.get(path) {
@@ -148,7 +154,9 @@ impl Store {
                 params![path, stamp.0, stamp.1],
             )?;
         }
-        for path in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
+        let kept = |p: &str| missing.iter().chain(&report.unreadable).any(|dir| Path::new(p).starts_with(dir));
+        let gone: Vec<&String> = indexed.keys().filter(|p| !on_disk.contains_key(*p) && !kept(p)).collect();
+        for path in gone {
             delete_file(&tx, path)?;
             tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
             report.removed += 1;
@@ -228,6 +236,25 @@ impl Store {
         )?)
     }
 
+    /// Ids of the chunks from files in any of `dirs`.
+    pub fn chunks_under(&self, dirs: &[PathBuf]) -> Result<HashSet<i64>> {
+        if dirs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut stmt = self.conn.prepare("SELECT id, path FROM chunks")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let inside = |p: &str| dirs.iter().any(|dir| Path::new(p).starts_with(dir));
+        Ok(rows.into_iter().filter(|(_, p)| inside(p)).map(|(id, _)| id).collect())
+    }
+
+    /// How many indexed files are in `dir` or its subfolders.
+    pub fn files_under(&self, dir: &Path) -> Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let paths = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(paths.iter().filter(|p| Path::new(p).starts_with(dir)).count())
+    }
+
     /// (files, chunks, chunks with embeddings)
     pub fn stats(&self) -> Result<(i64, i64, i64)> {
         Ok(self.conn.query_row(
@@ -260,16 +287,31 @@ fn delete_file(tx: &rusqlite::Transaction, path: &str) -> Result<()> {
 /// Directories that hold other people's Markdown, never the user's notes.
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "vendor", "venv", "site-packages"];
 
+/// Whether a subfolder or file of this name is left out: hidden, or in `SKIP_DIRS`.
+pub fn is_skipped(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.starts_with('.') || SKIP_DIRS.contains(&n))
+}
+
 /// Adds the Markdown files under `root` to `out` as absolute path →
 /// (mtime ns, size). Skips hidden and dependency directories and `excludes`.
-fn scan(root: &Path, excludes: &[PathBuf], out: &mut HashMap<String, (i64, i64)>) -> Result<()> {
+fn scan(
+    root: &Path,
+    excludes: &[PathBuf],
+    out: &mut HashMap<String, (i64, i64)>,
+    unreadable: &mut Vec<PathBuf>,
+) -> Result<()> {
     let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
-        e.depth() == 0
-            || !(e.file_name().to_str().is_some_and(|n| n.starts_with('.') || SKIP_DIRS.contains(&n))
-                || excludes.iter().any(|x| x == e.path()))
+        e.depth() == 0 || !(is_skipped(e.file_name()) || excludes.iter().any(|x| x == e.path()))
     });
     for entry in walker {
-        let entry = entry?;
+        let entry = match entry {
+            // One locked folder should not stop the rest being searched.
+            Err(e) if e.io_error().is_some_and(|io| io.kind() == ErrorKind::PermissionDenied) => {
+                unreadable.extend(e.path().map(Path::to_path_buf));
+                continue;
+            }
+            entry => entry?,
+        };
         let path = entry.path();
         if !entry.file_type().is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
@@ -283,4 +325,31 @@ fn scan(root: &Path, excludes: &[PathBuf], out: &mut HashMap<String, (i64, i64)>
         out.insert(path.to_string_lossy().into_owned(), (mtime, meta.len() as i64));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_in_a_missing_folder_stay_indexed_until_it_is_removed() {
+        let dir = std::env::temp_dir().join(format!("pds-test-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (here, away) = (dir.join("here"), dir.join("away"));
+        for d in [&here, &away] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("n.md"), "# Note\n\nzebra\n").unwrap();
+        }
+        let mut store = Store::open(&dir.join("index.db"), "test").unwrap();
+        store.sync(&[here.clone(), away.clone()], &[], &[]).unwrap();
+        std::fs::remove_dir_all(&away).unwrap();
+
+        let report = store.sync(&[here.clone()], &[], &[away.clone()]).unwrap();
+        assert!(!report.changed());
+        assert_eq!(store.chunks_under(&[away.clone()]).unwrap().len(), 1);
+
+        assert_eq!(store.sync(&[here], &[], &[]).unwrap().removed, 1);
+        assert!(store.chunks_under(&[away]).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

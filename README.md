@@ -35,10 +35,12 @@ cargo install --path .
 **3. Tell it where your notes are**
 
 ```
-pds --add-root ~/notes
+pds --add ~/notes
 ```
 
-This reads every `.md` file in the folder and its subfolders. The first time
+This adds the folder and everything inside it: every `.md` file, in every
+subfolder. You can name several folders at once, or go to a folder and run
+`pds --add` with no name. The first time
 takes a few minutes if you have hundreds of notes.
 
 **4. Search**
@@ -58,7 +60,9 @@ New and edited notes are picked up automatically the next time you search.
 | `pds -s <query>` | Meaning only |
 | `pds -n 20 <query>` | Show 20 results instead of 8 |
 | `pds -p <query>` | Print just `path:line`, for use in scripts |
-| `pds --add-root <folder>` | Add a folder of notes |
+| `pds --add <folder>...` | Add folders and all their subfolders (`-a` for short) |
+| `pds --folders` | List your folders and how many notes each has |
+| `pds --remove <folder>` | Stop searching a folder; your files are not touched |
 | `pds --index` | Update the index now, without searching |
 | `pds --rebuild` | Delete the index and build it again |
 
@@ -71,14 +75,21 @@ the note, or its folder name to open the folder.
 
 ## Choosing folders
 
-Your folders are listed in `~/.config/pds/roots`, one per line. Edit it to
-remove a folder, or start a line with `!` to skip a file or subfolder:
+Add folders with `pds --add`. Subfolders are always included, even ones you
+create later, so you only need to add the top folder.
+
+Your list is kept in `~/.config/pds/roots`, one folder per line. To skip a file
+or subfolder, edit that file and add a line starting with `!`:
 
 ```
 ~/notes
 ~/work/wiki
 !~/work/wiki/archive
 ```
+
+If a folder is missing, say on an unplugged drive, pds skips it with a warning
+and still searches the rest. Its notes stay in the index, ready for when it
+comes back. If it's gone for good, use `pds --remove <folder>`.
 
 Hidden folders and `node_modules`, `target`, `vendor`, `venv` and
 `site-packages` are always skipped.

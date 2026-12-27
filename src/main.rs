@@ -11,11 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 
-use roots::Roots;
+use roots::{Added, Roots};
 use store::Store;
 
 const MODEL: EmbeddingModel = EmbeddingModel::BGESmallENV15;
@@ -72,12 +72,27 @@ struct Cli {
     /// folders in ~/.config/pds/roots
     #[arg(long, env = "PDS_ROOT", value_delimiter = ':')]
     root: Vec<PathBuf>,
-    /// Add a folder to ~/.config/pds/roots, then index it
-    #[arg(long, value_name = "FOLDER", conflicts_with = "root")]
-    add_root: Option<PathBuf>,
+    /// Add folders, with all their subfolders, and index them. Adds the
+    /// current folder if none is named
+    #[arg(short, long, alias = "add-root", value_name = "FOLDER", num_args = 0.., conflicts_with_all = ["root", "query"])]
+    add: Option<Vec<PathBuf>>,
+    /// Stop searching these folders. The files themselves are not touched
+    #[arg(long, value_name = "FOLDER", num_args = 1.., conflicts_with_all = ["root", "query", "add"])]
+    remove: Option<Vec<PathBuf>>,
+    /// List your folders and how many notes each has
+    #[arg(long, conflicts_with_all = ["query", "add", "remove"])]
+    folders: bool,
     /// Index location
     #[arg(long, env = "PDS_DB", default_value_os_t = home().join(".cache/pds/index.db"))]
     db: PathBuf,
+}
+
+fn notes(n: usize) -> String {
+    match n {
+        0 => "no .md files".to_string(),
+        1 => "1 note".to_string(),
+        n => format!("{n} notes"),
+    }
 }
 
 fn home() -> PathBuf {
@@ -176,11 +191,27 @@ fn main() -> Result<()> {
 }
 
 fn run(mut cli: Cli) -> Result<()> {
-    if let Some(dir) = &cli.add_root {
-        let added = roots::add(dir, &home())?;
+    let mut added = Vec::new();
+    if let Some(dirs) = &mut cli.add {
+        if dirs.is_empty() {
+            let here = std::env::current_dir()?;
+            if home().canonicalize().is_ok_and(|h| h == here) {
+                bail!("this is your home folder; go to your notes first, or name a folder: pds --add <folder>");
+            }
+            dirs.push(here);
+        }
+        added = roots::add(dirs, &home())?;
+        cli.index = true;
+    }
+    if let Some(dirs) = &cli.remove {
+        let left = roots::remove(dirs, &home())?;
         if !cli.quiet {
-            let what = if added { "added to" } else { "already in" };
-            eprintln!("pds: {} {what} {}", dir.display(), roots::file(&home()).display());
+            for dir in dirs {
+                eprintln!("pds: removed {}", dir.display());
+            }
+        }
+        if left == 0 {
+            return Ok(());
         }
         cli.index = true;
     }
@@ -190,12 +221,40 @@ fn run(mut cli: Cli) -> Result<()> {
         store.reset()?;
         store = Store::open(&cli.db, MODEL_ID)?;
     }
-    let report = store.sync(&roots.dirs, &roots.excludes)?;
+    if !cli.quiet && !cli.folders {
+        for dir in &roots.missing {
+            eprintln!("pds: skipping {0} (not found; if it is gone for good: pds --remove '{0}')", dir.display());
+        }
+    }
+    let report = store.sync(&roots.dirs, &roots.excludes, &roots.missing)?;
     if report.changed() && !cli.quiet {
         eprintln!(
             "pds: indexed {} new, {} changed, {} removed",
             report.added, report.updated, report.removed
         );
+    }
+    if cli.folders {
+        for dir in &roots.dirs {
+            println!("{}  ({})", dir.display(), notes(store.files_under(dir)?));
+        }
+        for dir in &roots.missing {
+            println!("{}  (not found)", dir.display());
+        }
+        return Ok(());
+    }
+    if cli.index && !cli.quiet {
+        for a in &added {
+            match a {
+                Added::New(dir) => eprintln!("pds: added {} ({})", dir.display(), notes(store.files_under(dir)?)),
+                Added::Covered { dir, by } if dir == by => eprintln!("pds: {} is already added", dir.display()),
+                Added::Covered { dir, by } => {
+                    eprintln!("pds: {} is already searched, as part of {}", dir.display(), by.display())
+                }
+            }
+        }
+        for dir in &report.unreadable {
+            eprintln!("pds: skipped {} (permission denied)", dir.display());
+        }
     }
     let mut embedder = Embedder { model: None, quiet: cli.quiet };
     let query = cli.query.join(" ");
@@ -221,17 +280,26 @@ fn run(mut cli: Cli) -> Result<()> {
     }
 
     let terms = query_terms(&query);
+    // Notes that cannot be opened now stay out of the results. Fetch that
+    // many extra candidates, so they do not crowd out the rest.
+    let away: Vec<PathBuf> = roots.missing.iter().chain(&report.unreadable).cloned().collect();
+    let hidden = store.chunks_under(&away)?;
+    let limit = CANDIDATES + hidden.len();
     let mut rankings: Vec<Vec<i64>> = Vec::new();
     if !cli.sem && !terms.is_empty() {
         let fts = terms.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR ");
-        rankings.push(store.lexical(&fts, CANDIDATES)?);
+        rankings.push(store.lexical(&fts, limit)?);
     }
     if !cli.lex {
         embed_pending(&mut store, &mut embedder, cli.quiet)?;
         let q = embedder.embed(&[format!("{QUERY_PREFIX}{query}")])?;
-        rankings.push(store.dense(&q[0], CANDIDATES)?);
+        rankings.push(store.dense(&q[0], limit)?);
     }
 
+    for ranking in &mut rankings {
+        ranking.retain(|id| !hidden.contains(id));
+        ranking.truncate(CANDIDATES);
+    }
     let hits = fuse(&rankings);
     let mut per_doc: HashMap<String, usize> = HashMap::new();
     let mut sections: HashSet<(String, String)> = HashSet::new();

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::store::is_skipped;
+
 /// What a new roots file starts with.
 const HEADER: &str = "\
 # Folders pds indexes, one per line. A line starting with ! is a path to skip.
@@ -15,6 +17,8 @@ const HEADER: &str = "\
 pub struct Roots {
     pub dirs: Vec<PathBuf>,
     pub excludes: Vec<PathBuf>,
+    /// Listed folders that are not there now, such as on an unplugged drive.
+    pub missing: Vec<PathBuf>,
 }
 
 pub fn file(home: &Path) -> PathBuf {
@@ -28,23 +32,20 @@ impl Roots {
             let path = file(home);
             let (dirs, excludes) = parse(&read(&path)?, home);
             if dirs.is_empty() {
-                bail!("no folders to search yet; add one with: pds --add-root <folder>");
+                bail!("no folders to search yet; add one with: pds --add <folder>");
             }
             (dirs, excludes)
         } else {
             (cli.to_vec(), Vec::new())
         };
-        // A missing folder must be an error, not an empty scan: syncing
-        // against it would drop every chunk indexed from it.
-        let dirs = dirs
-            .iter()
-            .map(|d| match d.canonicalize() {
-                Ok(c) if c.is_dir() => Ok(c),
-                _ => bail!("{} is not a directory (check --root, PDS_ROOT or {})", d.display(), file(home).display()),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let excludes = excludes.iter().map(|e| e.canonicalize().unwrap_or_else(|_| e.clone())).collect();
-        Ok(Roots { dirs, excludes })
+        // A missing folder on the list may just be unplugged, so it is set
+        // aside. One named for this run is more likely a typo.
+        let (dirs, missing): (Vec<_>, Vec<_>) = dirs.iter().map(|d| resolve(d)).partition(|d| d.is_dir());
+        if let (false, Some(dir)) = (cli.is_empty(), missing.first()) {
+            bail!("{} is not a folder (check --root or PDS_ROOT)", dir.display());
+        }
+        let excludes = excludes.iter().map(|e| resolve(e)).collect();
+        Ok(Roots { dirs, excludes, missing })
     }
 }
 
@@ -57,26 +58,86 @@ fn read(path: &Path) -> Result<String> {
     }
 }
 
-/// Append `dir` to the roots file, creating the file if needed.
-/// Returns false if it was already listed.
-pub fn add(dir: &Path, home: &Path) -> Result<bool> {
-    let dir = dir.canonicalize().ok().filter(|d| d.is_dir());
-    let Some(dir) = dir else { bail!("--add-root needs an existing folder") };
+/// What `add` did with one folder.
+#[derive(Debug, PartialEq)]
+pub enum Added {
+    New(PathBuf),
+    /// Already searched, as this listed folder or a subfolder of it.
+    Covered { dir: PathBuf, by: PathBuf },
+}
+
+/// Append folders to the roots file, creating the file if needed. Nothing is
+/// written unless every folder exists.
+pub fn add(dirs: &[PathBuf], home: &Path) -> Result<Vec<Added>> {
     let path = file(home);
     let mut text = read(&path)?;
-    let listed = parse(&text, home).0.iter().any(|d| d.canonicalize().ok().as_deref() == Some(dir.as_path()));
-    if listed {
-        return Ok(false);
+    let (listed, excludes) = parse(&text, home);
+    let mut listed: Vec<PathBuf> = listed.iter().map(|d| resolve(d)).collect();
+    let excludes: Vec<PathBuf> = excludes.iter().map(|e| resolve(e)).collect();
+    let mut out = Vec::new();
+    for given in dirs {
+        let dir = resolve(given);
+        if !dir.is_dir() {
+            bail!("{} is not a folder", given.display());
+        }
+        if let Some(by) = listed.iter().find(|root| covers(root, &dir, &excludes)) {
+            out.push(Added::Covered { by: by.clone(), dir });
+            continue;
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("{}\n", dir.display()));
+        listed.push(dir.clone());
+        out.push(Added::New(dir));
     }
-    if !text.ends_with('\n') {
-        text.push('\n');
+    if out.iter().any(|a| matches!(a, Added::New(_))) {
+        write(&path, &text)?;
     }
-    text.push_str(&format!("{}\n", dir.display()));
+    Ok(out)
+}
+
+/// Take folders off the roots file, leaving its other lines as they are. The
+/// folders need not exist any more. Returns how many folders are still listed.
+pub fn remove(dirs: &[PathBuf], home: &Path) -> Result<usize> {
+    let path = file(home);
+    let mut text = read(&path)?;
+    for given in dirs {
+        let dir = resolve(given);
+        let is_dir = |line: &str| parse(line, home).0.iter().any(|d| resolve(d) == dir);
+        let kept: String = text.split_inclusive('\n').filter(|l| !is_dir(l)).collect();
+        if kept == text {
+            bail!("{} is not one of your folders (see pds --folders)", given.display());
+        }
+        text = kept;
+    }
+    write(&path, &text)?;
+    Ok(parse(&text, home).0.len())
+}
+
+/// Whether scanning `root` already reaches the files in `dir`.
+fn covers(root: &Path, dir: &Path, excludes: &[PathBuf]) -> bool {
+    let Ok(rel) = dir.strip_prefix(root) else { return false };
+    !rel.iter().any(is_skipped) && !excludes.iter().any(|x| x != root && x.starts_with(root) && dir.starts_with(x))
+}
+
+/// Absolute path with symlinks resolved, as far as the path still exists.
+fn resolve(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for dir in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
+            // Joining an empty rest would add a trailing slash.
+            return if rest.as_os_str().is_empty() { real } else { real.join(rest) };
+        }
+    }
+    path
+}
+
+fn write(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-    Ok(true)
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
 }
 
 fn parse(text: &str, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -109,5 +170,60 @@ mod tests {
     fn a_new_roots_file_lists_nothing() {
         let (dirs, excludes) = parse(HEADER, Path::new("/home/me"));
         assert!(dirs.is_empty() && excludes.is_empty());
+    }
+
+    /// A home folder with `notes/work/deep` and `notes/.git` in it.
+    fn temp_home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("pds-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in ["notes/work/deep", "notes/.git", "wiki"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        home.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn add_skips_folders_already_covered() {
+        let home = temp_home("add");
+        let (notes, deep, hidden) = (home.join("notes"), home.join("notes/work/deep"), home.join("notes/.git"));
+        let covered = |dir: &Path| Added::Covered { dir: dir.to_path_buf(), by: notes.clone() };
+        assert_eq!(
+            add(&[notes.clone(), deep.clone(), notes.clone(), hidden.clone()], &home).unwrap(),
+            [Added::New(notes.clone()), covered(&deep), covered(&notes), Added::New(hidden)]
+        );
+        // An excluded subfolder is not covered, so it can be added.
+        std::fs::write(file(&home), "~/notes\n!~/notes/work\n").unwrap();
+        assert_eq!(add(&[deep.clone()], &home).unwrap(), [Added::New(deep)]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn add_writes_nothing_if_any_folder_is_missing() {
+        let home = temp_home("missing");
+        assert!(add(&[home.join("notes"), home.join("nope")], &home).is_err());
+        assert!(!file(&home).exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_is_set_aside_unless_named_for_this_run() {
+        let home = temp_home("unplugged");
+        add(&[home.join("notes"), home.join("wiki")], &home).unwrap();
+        std::fs::remove_dir(home.join("wiki")).unwrap();
+        let roots = Roots::load(&[], &home).unwrap();
+        assert_eq!((roots.dirs, roots.missing), (vec![home.join("notes")], vec![home.join("wiki")]));
+        assert!(Roots::load(&[home.join("wiki")], &home).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn remove_keeps_other_lines_and_handles_deleted_folders() {
+        let home = temp_home("remove");
+        add(&[home.join("wiki")], &home).unwrap();
+        std::fs::write(file(&home), "# mine\n~/notes\n~/gone\n!~/notes/work\n").unwrap();
+        assert_eq!(remove(&[home.join("gone")], &home).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(file(&home)).unwrap(), "# mine\n~/notes\n!~/notes/work\n");
+        assert!(remove(&[home.join("wiki")], &home).is_err());
+        std::fs::remove_dir_all(home).unwrap();
     }
 }
