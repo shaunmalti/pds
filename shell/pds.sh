@@ -1,9 +1,9 @@
 # pds shell integration, for zsh and bash. Source from ~/.zshrc or ~/.bashrc:
-#   [ -f ~/Repos/pds/shell/pds.sh ] && source ~/Repos/pds/shell/pds.sh
+#   source /path/to/pds/shell/pds.sh
 #
 #   pds <query>     hybrid search (keyword + meaning), prints ranked sections
 #   pds -l <query>  keyword-only, instant
-#   pdo <query>     open the top hit at its line in VS Code (or $EDITOR)
+#   pdo <query>     open the top hit at its line in $VISUAL / $EDITOR (or VS Code)
 #   pdi <query>     pick a hit interactively with fzf, with a preview
 
 case ":$PATH:" in
@@ -14,11 +14,21 @@ esac
 command -v pds >/dev/null 2>&1 || return 0
 
 _pds_open() {
-  local file="${1%:*}" line="${1##*:}"
-  if [ -n "${VISUAL:-$EDITOR}" ]; then
-    "${VISUAL:-$EDITOR}" "+$line" "$file"
+  local file="${1%:*}" line="${1##*:}" editor="${VISUAL:-$EDITOR}"
+  if [ -n "$editor" ]; then
+    # Editors disagree on how to name a line; +N is the vi/emacs/nano way.
+    local name="${editor%% *}"
+    case "${name##*/}" in
+      code|code-insiders|codium|cursor|windsurf) set -- -g "$file:$line" ;;
+      subl|zed|hx) set -- "$file:$line" ;;
+      *) set -- "+$line" "$file" ;;
+    esac
+    # Through sh, as git does, so an editor with flags ("code -w") works.
+    sh -c "$editor \"\$@\"" "$editor" "$@"
   elif command -v code >/dev/null 2>&1; then
     code -g "$file:$line"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$file"
   else
     open "$file"
   fi

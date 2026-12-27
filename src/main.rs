@@ -1,19 +1,21 @@
-//! pds: hybrid search over a folder of Markdown notes.
+//! pds: hybrid search over folders of Markdown notes.
 //!
 //! Keyword search (SQLite FTS5, BM25) and meaning search (BGE-small
 //! embeddings) are run separately and merged with reciprocal rank fusion.
 
 mod chunk;
+mod roots;
 mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Parser;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 
+use roots::Roots;
 use store::Store;
 
 const MODEL: EmbeddingModel = EmbeddingModel::BGESmallENV15;
@@ -38,7 +40,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 #[derive(Parser)]
-#[command(version, about = "Hybrid keyword + meaning search over your personal docs")]
+#[command(version, about = "Hybrid keyword + meaning search over your Markdown notes")]
 struct Cli {
     /// What to search for
     query: Vec<String>,
@@ -66,9 +68,13 @@ struct Cli {
     /// No progress output
     #[arg(short, long)]
     quiet: bool,
-    /// Folder of Markdown files to search
-    #[arg(long, env = "PDS_ROOT", default_value_os_t = home().join("Repos/personal_docs"))]
-    root: PathBuf,
+    /// Folder of Markdown files to search; repeat for several. Defaults to the
+    /// folders in ~/.config/pds/roots
+    #[arg(long, env = "PDS_ROOT", value_delimiter = ':')]
+    root: Vec<PathBuf>,
+    /// Add a folder to ~/.config/pds/roots, then index it
+    #[arg(long, value_name = "FOLDER", conflicts_with = "root")]
+    add_root: Option<PathBuf>,
     /// Index location
     #[arg(long, env = "PDS_DB", default_value_os_t = home().join(".cache/pds/index.db"))]
     db: PathBuf,
@@ -130,6 +136,7 @@ fn embed_pending(store: &mut Store, embedder: &mut Embedder, quiet: bool) -> Res
     }
     sized.sort_by_key(|(n, _, _)| *n);
     let total = sized.len();
+    let tty = std::io::stderr().is_terminal();
     let mut start = 0;
     while start < total {
         let mut end = start + 1;
@@ -141,21 +148,49 @@ fn embed_pending(store: &mut Store, embedder: &mut Embedder, quiet: bool) -> Res
         let items: Vec<(i64, Vec<f32>)> = sized[start..end].iter().map(|(_, id, _)| *id).zip(vecs).collect();
         store.save_embeddings(&items)?;
         start = end;
+        // In place on a terminal; one line per batch when piped, so a log
+        // can be tailed for progress (the Alfred workflow does).
+        if !quiet && tty {
+            eprint!("\rpds: embedded {end}/{total} chunks");
+        } else if !quiet {
+            eprintln!("pds: embedded {end}/{total} chunks");
+        }
+    }
+    if !quiet && tty {
+        eprintln!();
     }
     Ok(total)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if !cli.root.is_dir() {
-        bail!("{} is not a directory (set PDS_ROOT or --root)", cli.root.display());
+    let alfred = cli.alfred;
+    match run(cli) {
+        // Alfred shows only stdout, so an error has to be a result there.
+        Err(e) if alfred => {
+            println!(r#"{{"items":[{{"title":{},"valid":false}}]}}"#, json(&format!("{e:#}")));
+            Ok(())
+        }
+        result => result,
     }
+}
+
+fn run(mut cli: Cli) -> Result<()> {
+    if let Some(dir) = &cli.add_root {
+        let added = roots::add(dir, &home())?;
+        if !cli.quiet {
+            let what = if added { "added to" } else { "already in" };
+            eprintln!("pds: {} {what} {}", dir.display(), roots::file(&home()).display());
+        }
+        cli.index = true;
+    }
+    let roots = Roots::load(&cli.root, &home())?;
     let mut store = Store::open(&cli.db, MODEL_ID)?;
     if cli.rebuild {
         store.reset()?;
         store = Store::open(&cli.db, MODEL_ID)?;
     }
-    let report = store.sync(&cli.root)?;
+    let report = store.sync(&roots.dirs, &roots.excludes)?;
     if report.changed() && !cli.quiet {
         eprintln!(
             "pds: indexed {} new, {} changed, {} removed",
@@ -166,17 +201,18 @@ fn main() -> Result<()> {
     let query = cli.query.join(" ");
 
     if cli.alfred && query.trim().is_empty() {
-        println!(r#"{{"items":[{{"title":"Search personal docs…","valid":false}}]}}"#);
+        println!(r#"{{"items":[{{"title":"Search your notes…","valid":false}}]}}"#);
         return Ok(());
     }
     if cli.index || cli.rebuild || query.trim().is_empty() {
         embed_pending(&mut store, &mut embedder, cli.quiet)?;
         if !cli.quiet {
             let (files, chunks, embedded) = store.stats()?;
-            eprintln!(
-                "pds: {files} files, {chunks} chunks ({embedded} embedded) from {}",
-                cli.root.display()
-            );
+            let from = match roots.dirs.as_slice() {
+                [one] => one.display().to_string(),
+                many => format!("{} folders", many.len()),
+            };
+            eprintln!("pds: {files} files, {chunks} chunks ({embedded} embedded) from {from}");
             if query.trim().is_empty() && !cli.index && !cli.rebuild {
                 eprintln!("usage: pds <query>   (pds --help for options)");
             }
@@ -215,11 +251,11 @@ fn main() -> Result<()> {
         *seen += 1;
         shown += 1;
         if cli.alfred {
-            alfred_items.push(alfred_item(&row, &cli.root, &terms));
+            alfred_items.push(alfred_item(&row, &roots.dirs, &terms));
         } else if cli.paths {
-            println!("{}:{}", cli.root.join(&row.path).display(), row.line);
+            println!("{}:{}", row.path, row.line);
         } else {
-            print_hit(shown, &row, &cli.root, &terms, color);
+            print_hit(shown, &row, &roots.dirs, &terms, color);
         }
         if shown >= cli.num {
             break;
@@ -236,11 +272,26 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// A path as shown in results: relative to its root, and prefixed with the
+/// root's folder name when several folders are indexed.
+fn shown_path(path: &str, roots: &[PathBuf]) -> String {
+    for root in roots {
+        if let Ok(rel) = Path::new(path).strip_prefix(root) {
+            let rel = rel.to_string_lossy();
+            return match root.file_name() {
+                Some(name) if roots.len() > 1 => format!("{}/{rel}", name.to_string_lossy()),
+                _ => rel.into_owned(),
+            };
+        }
+    }
+    path.to_string()
+}
+
 /// One Alfred Script Filter result. Enter passes `path:line` on to the
 /// workflow; Cmd+Enter passes the folder; Shift previews the file.
-fn alfred_item(row: &store::ChunkRow, root: &Path, terms: &[String]) -> String {
-    let file = root.join(&row.path);
-    let folder = file.parent().unwrap_or(root);
+fn alfred_item(row: &store::ChunkRow, roots: &[PathBuf], terms: &[String]) -> String {
+    let file = Path::new(&row.path);
+    let folder = file.parent().unwrap_or(file);
     let title = if row.heading.is_empty() {
         row.title.clone()
     } else {
@@ -250,7 +301,7 @@ fn alfred_item(row: &store::ChunkRow, root: &Path, terms: &[String]) -> String {
     format!(
         r#"{{"title":{},"subtitle":{},"arg":{},"quicklookurl":{},"mods":{{"cmd":{{"arg":{},"subtitle":"Open folder in Finder"}}}}}}"#,
         json(&title),
-        json(&format!("{}:{}  ·  {snippet}", row.path, row.line)),
+        json(&format!("{}:{}  ·  {snippet}", shown_path(&row.path, roots), row.line)),
         json(&format!("{}:{}", file.display(), row.line)),
         json(&file.to_string_lossy()),
         json(&folder.to_string_lossy()),
@@ -378,7 +429,8 @@ fn link(target: &Path, text: &str) -> String {
     format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
 }
 
-fn print_hit(rank: usize, row: &store::ChunkRow, root: &Path, terms: &[String], color: bool) {
+fn print_hit(rank: usize, row: &store::ChunkRow, roots: &[PathBuf], terms: &[String], color: bool) {
+    let shown = shown_path(&row.path, roots);
     let stems: Vec<String> = terms.iter().map(|t| stem(t)).collect();
     let location = if row.heading.is_empty() {
         row.title.clone()
@@ -388,20 +440,20 @@ fn print_hit(rank: usize, row: &store::ChunkRow, root: &Path, terms: &[String], 
     if color {
         // Cmd-click in iTerm2: the folder part opens the topic folder in
         // Finder, the file name opens the document.
-        let file = root.join(&row.path);
-        let (dir, name) = match row.path.rsplit_once('/') {
+        let file = Path::new(&row.path);
+        let (dir, name) = match shown.rsplit_once('/') {
             Some((dir, name)) => (format!("{dir}/"), name),
-            None => (String::new(), row.path.as_str()),
+            None => (String::new(), shown.as_str()),
         };
         let dir_link = match file.parent() {
             Some(parent) if !dir.is_empty() => link(parent, &dir),
             _ => String::new(),
         };
         println!("\x1b[1m{rank:>2}  {location}\x1b[0m");
-        println!("    \x1b[36m{dir_link}{}:{}\x1b[0m", link(&file, name), row.line);
+        println!("    \x1b[36m{dir_link}{}:{}\x1b[0m", link(file, name), row.line);
     } else {
         println!("{rank:>2}  {location}");
-        println!("    {}:{}", row.path, row.line);
+        println!("    {shown}:{}", row.line);
     }
     for line in snippet(&row.body, terms) {
         if color {
@@ -418,7 +470,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rrf_matches_primer_worked_example() {
+    fn rrf_matches_worked_example() {
         // BM25: A, B, C. Dense: C, A, D. Expected fused order: A, C, B, D.
         let (a, b, c, d) = (1, 2, 3, 4);
         assert_eq!(fuse(&[vec![a, b, c], vec![c, a, d]]), vec![a, c, b, d]);
@@ -433,6 +485,13 @@ mod tests {
     #[test]
     fn json_escapes_quotes_backslashes_and_controls() {
         assert_eq!(json("a \"b\" \\ c\nd"), r#""a \"b\" \\ c\u000ad""#);
+    }
+
+    #[test]
+    fn shown_path_names_the_root_only_among_several() {
+        let (a, b) = (PathBuf::from("/x/notes"), PathBuf::from("/y/wiki"));
+        assert_eq!(shown_path("/x/notes/ml/rrf.md", &[a.clone()]), "ml/rrf.md");
+        assert_eq!(shown_path("/y/wiki/rrf.md", &[a, b]), "wiki/rrf.md");
     }
 
     #[test]

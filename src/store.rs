@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 use crate::chunk::chunk_markdown;
 
 /// Bump when the schema or chunking changes, to force a rebuild.
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 
 pub struct Store {
     conn: Connection,
@@ -108,9 +108,13 @@ impl Store {
         Ok(())
     }
 
-    /// Bring chunk text in line with the Markdown files under `root`.
-    pub fn sync(&mut self, root: &Path) -> Result<SyncReport> {
-        let on_disk = scan(root)?;
+    /// Bring chunk text in line with the Markdown files under `roots`.
+    /// Files are keyed by absolute path, so overlapping roots count once.
+    pub fn sync(&mut self, roots: &[PathBuf], excludes: &[PathBuf]) -> Result<SyncReport> {
+        let mut on_disk = HashMap::new();
+        for root in roots {
+            scan(root, excludes, &mut on_disk)?;
+        }
         let indexed: HashMap<String, (i64, i64)> = {
             let mut stmt = self.conn.prepare("SELECT path, mtime, size FROM files")?;
             stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
@@ -119,20 +123,20 @@ impl Store {
 
         let mut report = SyncReport::default();
         let tx = self.conn.transaction()?;
-        for (rel, stamp) in &on_disk {
-            match indexed.get(rel) {
+        for (path, stamp) in &on_disk {
+            match indexed.get(path) {
                 Some(old) if old == stamp => continue,
                 Some(_) => report.updated += 1,
                 None => report.added += 1,
             }
-            delete_file(&tx, rel)?;
-            let text = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
-            let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel);
+            delete_file(&tx, path)?;
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path);
             let doc = chunk_markdown(&text, stem);
             for c in &doc.chunks {
                 tx.execute(
                     "INSERT INTO chunks (path, title, heading, line, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![rel, doc.title, c.heading, c.line as i64, c.body],
+                    params![path, doc.title, c.heading, c.line as i64, c.body],
                 )?;
                 tx.execute(
                     "INSERT INTO chunks_fts (rowid, title, heading, body) VALUES (?1, ?2, ?3, ?4)",
@@ -141,12 +145,12 @@ impl Store {
             }
             tx.execute(
                 "INSERT OR REPLACE INTO files (path, mtime, size) VALUES (?1, ?2, ?3)",
-                params![rel, stamp.0, stamp.1],
+                params![path, stamp.0, stamp.1],
             )?;
         }
-        for rel in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
-            delete_file(&tx, rel)?;
-            tx.execute("DELETE FROM files WHERE path = ?1", [rel])?;
+        for path in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
+            delete_file(&tx, path)?;
+            tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
             report.removed += 1;
         }
         tx.commit()?;
@@ -244,30 +248,30 @@ fn embed_text(title: &str, heading: &str, body: &str) -> String {
     }
 }
 
-fn delete_file(tx: &rusqlite::Transaction, rel: &str) -> Result<()> {
+fn delete_file(tx: &rusqlite::Transaction, path: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE path = ?1)",
-        [rel],
+        [path],
     )?;
-    tx.execute("DELETE FROM chunks WHERE path = ?1", [rel])?;
+    tx.execute("DELETE FROM chunks WHERE path = ?1", [path])?;
     Ok(())
 }
 
-/// Markdown files under `root` as relative path → (mtime ns, size). Skips
-/// hidden directories and the top-level README, which is only an index of links.
-fn scan(root: &Path) -> Result<HashMap<String, (i64, i64)>> {
-    let mut out = HashMap::new();
+/// Directories that hold other people's Markdown, never the user's notes.
+const SKIP_DIRS: &[&str] = &["node_modules", "target", "vendor", "venv", "site-packages"];
+
+/// Adds the Markdown files under `root` to `out` as absolute path →
+/// (mtime ns, size). Skips hidden and dependency directories and `excludes`.
+fn scan(root: &Path, excludes: &[PathBuf], out: &mut HashMap<String, (i64, i64)>) -> Result<()> {
     let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
-        e.depth() == 0 || !e.file_name().to_str().is_some_and(|n| n.starts_with('.'))
+        e.depth() == 0
+            || !(e.file_name().to_str().is_some_and(|n| n.starts_with('.') || SKIP_DIRS.contains(&n))
+                || excludes.iter().any(|x| x == e.path()))
     });
     for entry in walker {
         let entry = entry?;
         let path = entry.path();
         if !entry.file_type().is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        let rel: PathBuf = path.strip_prefix(root)?.to_path_buf();
-        if rel == Path::new("README.md") {
             continue;
         }
         let meta = entry.metadata()?;
@@ -276,7 +280,7 @@ fn scan(root: &Path) -> Result<HashMap<String, (i64, i64)>> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-        out.insert(rel.to_string_lossy().into_owned(), (mtime, meta.len() as i64));
+        out.insert(path.to_string_lossy().into_owned(), (mtime, meta.len() as i64));
     }
-    Ok(out)
+    Ok(())
 }

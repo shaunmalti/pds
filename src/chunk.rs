@@ -1,7 +1,7 @@
 //! Split a Markdown document into searchable chunks.
 //!
 //! A chunk is one section (headings up to `###`), so results point at a
-//! specific part of a primer. Long sections are split into overlapping
+//! specific part of a document. Long sections are split into overlapping
 //! windows so each chunk fits comfortably in the embedding model's context.
 
 // About 180 words of Markdown/LaTeX is roughly 256 tokens, the embedding limit.
