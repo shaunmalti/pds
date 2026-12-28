@@ -17,10 +17,24 @@ use walkdir::WalkDir;
 use crate::chunk::chunk_markdown;
 
 /// Bump when the schema or chunking changes, to force a rebuild.
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
+/// The last version with one vector per chunk, always from this model.
+const V3: (&str, &str) = ("3:bge-small-en-v1.5", "bge-small-en-v1.5");
+
+const EMBEDDINGS: &str = "
+    CREATE TABLE embeddings (
+        model TEXT NOT NULL,
+        chunk INTEGER NOT NULL,
+        emb BLOB NOT NULL,
+        PRIMARY KEY (model, chunk)
+    );
+    CREATE INDEX embeddings_chunk ON embeddings(chunk);";
 
 pub struct Store {
     conn: Connection,
+    /// The model whose vectors are read and written. Other models' vectors are
+    /// kept, so switching back needs no re-embedding.
+    model: String,
 }
 
 #[derive(Debug, Default)]
@@ -47,20 +61,39 @@ pub struct ChunkRow {
 }
 
 impl Store {
-    pub fn open(path: &Path, model_id: &str) -> Result<Self> {
+    pub fn open(path: &Path, model: &str) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        let store = Store { conn };
-        let want = format!("{SCHEMA_VERSION}:{model_id}");
-        if store.meta("version")?.as_deref() != Some(want.as_str()) {
-            store.reset()?;
-            store.set_meta("version", &want)?;
+        let store = Store { conn, model: model.to_string() };
+        if store.meta("version")?.as_deref() != Some(SCHEMA_VERSION) {
+            // Look again under a write lock: a background index may be
+            // upgrading the same file. An error drops the connection, which
+            // rolls back.
+            store.conn.execute_batch("BEGIN IMMEDIATE")?;
+            match store.meta("version")?.as_deref() {
+                Some(SCHEMA_VERSION) => {}
+                Some(v) if v == V3.0 => store.upgrade_v3()?,
+                _ => store.reset()?,
+            }
+            store.set_meta("version", SCHEMA_VERSION)?;
+            store.conn.execute_batch("COMMIT")?;
         }
         Ok(store)
+    }
+
+    /// Move vectors out of `chunks` into their own table, one per model.
+    fn upgrade_v3(&self) -> Result<()> {
+        self.conn.execute_batch(EMBEDDINGS)?;
+        self.conn.execute(
+            "INSERT INTO embeddings (model, chunk, emb) SELECT ?1, id, emb FROM chunks WHERE emb IS NOT NULL",
+            [V3.1],
+        )?;
+        self.conn.execute_batch("ALTER TABLE chunks DROP COLUMN emb")?;
+        Ok(())
     }
 
     pub fn reset(&self) -> Result<()> {
@@ -69,6 +102,7 @@ impl Store {
              DROP TABLE IF EXISTS files;
              DROP TABLE IF EXISTS chunks;
              DROP TABLE IF EXISTS chunks_fts;
+             DROP TABLE IF EXISTS embeddings;
              CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE files (path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL);
              CREATE TABLE chunks (
@@ -77,12 +111,12 @@ impl Store {
                  title TEXT NOT NULL,
                  heading TEXT NOT NULL,
                  line INTEGER NOT NULL,
-                 body TEXT NOT NULL,
-                 emb BLOB
+                 body TEXT NOT NULL
              );
              CREATE INDEX chunks_path ON chunks(path);
              CREATE VIRTUAL TABLE chunks_fts USING fts5(title, heading, body, tokenize = 'porter unicode61');",
         )?;
+        self.conn.execute_batch(EMBEDDINGS)?;
         Ok(())
     }
 
@@ -169,8 +203,11 @@ impl Store {
     pub fn pending_embeddings(&self) -> Result<Vec<(i64, String)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, heading, body FROM chunks WHERE emb IS NULL")?;
-        let rows = stmt.query_map([], |r| {
+            .prepare(
+                "SELECT id, title, heading, body FROM chunks
+                 WHERE id NOT IN (SELECT chunk FROM embeddings WHERE model = ?1)",
+            )?;
+        let rows = stmt.query_map([&self.model], |r| {
             let (title, heading, body): (String, String, String) = (r.get(1)?, r.get(2)?, r.get(3)?);
             Ok((r.get(0)?, embed_text(&title, &heading, &body)))
         })?;
@@ -180,10 +217,13 @@ impl Store {
     pub fn save_embeddings(&mut self, items: &[(i64, Vec<f32>)]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare("UPDATE chunks SET emb = ?2 WHERE id = ?1")?;
+            // A chunk can be gone by now, if another run saw its file change.
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO embeddings (model, chunk, emb) SELECT ?1, id, ?3 FROM chunks WHERE id = ?2",
+            )?;
             for (id, v) in items {
                 let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                stmt.execute(params![id, bytes])?;
+                stmt.execute(params![self.model, id, bytes])?;
             }
         }
         tx.commit()?;
@@ -203,9 +243,9 @@ impl Store {
     /// Brute-force cosine similarity. Vectors are stored unit-length, so a dot
     /// product is enough. A few thousand 384-d vectors take well under a millisecond.
     pub fn dense(&self, query: &[f32], limit: usize) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare("SELECT id, emb FROM chunks WHERE emb IS NOT NULL")?;
+        let mut stmt = self.conn.prepare("SELECT chunk, emb FROM embeddings WHERE model = ?1")?;
         let mut scored: Vec<(i64, f32)> = stmt
-            .query_map([], |r| {
+            .query_map([&self.model], |r| {
                 let id: i64 = r.get(0)?;
                 let bytes: Vec<u8> = r.get(1)?;
                 let dot = bytes
@@ -258,8 +298,9 @@ impl Store {
     /// (files, chunks, chunks with embeddings)
     pub fn stats(&self) -> Result<(i64, i64, i64)> {
         Ok(self.conn.query_row(
-            "SELECT (SELECT count(*) FROM files), count(*), count(emb) FROM chunks",
-            [],
+            "SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM chunks),
+                    (SELECT count(*) FROM embeddings WHERE model = ?1)",
+            [&self.model],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
     }
@@ -280,6 +321,7 @@ fn delete_file(tx: &rusqlite::Transaction, path: &str) -> Result<()> {
         "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE path = ?1)",
         [path],
     )?;
+    tx.execute("DELETE FROM embeddings WHERE chunk IN (SELECT id FROM chunks WHERE path = ?1)", [path])?;
     tx.execute("DELETE FROM chunks WHERE path = ?1", [path])?;
     Ok(())
 }
@@ -330,6 +372,61 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vectors_are_kept_per_model_and_go_with_their_file() {
+        let dir = std::env::temp_dir().join(format!("pds-test-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let notes = dir.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("n.md"), "# Note\n\nzebra\n").unwrap();
+        let db = dir.join("index.db");
+
+        let mut a = Store::open(&db, "a").unwrap();
+        a.sync(&[notes.clone()], &[], &[]).unwrap();
+        let id = a.pending_embeddings().unwrap()[0].0;
+        a.save_embeddings(&[(id, vec![1.0, 0.0])]).unwrap();
+
+        let mut b = Store::open(&db, "b").unwrap();
+        assert_eq!(b.stats().unwrap(), (1, 1, 0));
+        assert!(b.dense(&[1.0], 5).unwrap().is_empty());
+        b.save_embeddings(&[(id, vec![1.0])]).unwrap();
+        assert!(Store::open(&db, "a").unwrap().pending_embeddings().unwrap().is_empty());
+
+        std::fs::remove_file(notes.join("n.md")).unwrap();
+        b.sync(&[notes], &[], &[]).unwrap();
+        let left: i64 = b.conn.query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_version_3_index_keeps_its_vectors() {
+        let dir = std::env::temp_dir().join(format!("pds-test-v3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('version', '3:bge-small-en-v1.5');
+                 CREATE TABLE files (path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL);
+                 INSERT INTO files VALUES ('/n.md', 1, 1);
+                 CREATE TABLE chunks (id INTEGER PRIMARY KEY, path TEXT NOT NULL, title TEXT NOT NULL,
+                     heading TEXT NOT NULL, line INTEGER NOT NULL, body TEXT NOT NULL, emb BLOB);
+                 CREATE INDEX chunks_path ON chunks(path);
+                 INSERT INTO chunks VALUES (1, '/n.md', 't', '', 1, 'b', x'0000803F'), (2, '/n.md', 't', '', 2, 'c', NULL);",
+            )
+            .unwrap();
+        let store = Store::open(&db, "bge-small-en-v1.5").unwrap();
+        assert_eq!(store.stats().unwrap(), (1, 2, 1));
+        assert_eq!(store.dense(&[1.0], 5).unwrap(), [1]);
+        assert_eq!(store.pending_embeddings().unwrap()[0].0, 2);
+        drop(store);
+        assert_eq!(Store::open(&db, "bge-small-en-v1.5").unwrap().stats().unwrap(), (1, 2, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn notes_in_a_missing_folder_stay_indexed_until_it_is_removed() {

@@ -1,9 +1,10 @@
 //! pds: hybrid search over folders of Markdown notes.
 //!
-//! Keyword search (SQLite FTS5, BM25) and meaning search (BGE-small
-//! embeddings) are run separately and merged with reciprocal rank fusion.
+//! Keyword search (SQLite FTS5, BM25) and meaning search (embeddings
+//! from a small local model) are run separately and merged with reciprocal rank fusion.
 
 mod chunk;
+mod model;
 mod roots;
 mod store;
 
@@ -11,19 +12,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{TextEmbedding, TextInitOptions};
 
+use model::Model;
 use roots::{Added, Roots};
 use store::Store;
 
-const MODEL: EmbeddingModel = EmbeddingModel::BGESmallENV15;
-const MODEL_ID: &str = "bge-small-en-v1.5";
-/// BGE v1.5 expects this instruction on queries (not on passages).
-const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
-/// Inputs are truncated to this many tokens; chunks are sized to fit.
-const MAX_TOKENS: usize = 256;
 /// Padded tokens per embedding batch (batch size × longest input).
 const BATCH_TOKENS: usize = 512;
 /// Candidates taken from each ranker before fusion.
@@ -59,6 +55,10 @@ struct Cli {
     /// Print results as Alfred Script Filter JSON
     #[arg(long, conflicts_with = "paths")]
     alfred: bool,
+    /// Switch to another model for searching by meaning. Lists the models if
+    /// none is named
+    #[arg(long, value_name = "NAME", num_args = 0..=1, conflicts_with_all = ["query", "add", "remove", "folders", "lex"])]
+    model: Option<Option<String>>,
     /// Sync the index and embed any new chunks, then exit
     #[arg(long)]
     index: bool,
@@ -101,15 +101,20 @@ fn home() -> PathBuf {
 
 /// Loads the embedding model on first use, so keyword-only runs stay instant.
 struct Embedder {
+    spec: &'static Model,
     model: Option<TextEmbedding>,
     quiet: bool,
 }
 
 impl Embedder {
+    fn new(spec: &'static Model, quiet: bool) -> Self {
+        Embedder { spec, model: None, quiet }
+    }
+
     fn get(&mut self) -> Result<&mut TextEmbedding> {
         if self.model.is_none() {
-            let opts = TextInitOptions::new(MODEL)
-                .with_max_length(MAX_TOKENS)
+            let opts = TextInitOptions::new(self.spec.kind.clone())
+                .with_max_length(self.spec.max_tokens)
                 .with_cache_dir(home().join(".cache/pds/models"))
                 .with_show_download_progress(!self.quiet && std::io::stderr().is_terminal());
             self.model = Some(TextEmbedding::try_new(opts)?);
@@ -132,6 +137,27 @@ impl Embedder {
         }
         Ok(vecs)
     }
+
+    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
+        let text = format!("{}{query}", self.spec.query_prefix);
+        self.embed(&[text])?.pop().context("the model returned nothing")
+    }
+
+    /// Download the model if needed, and test that it can do the job: vectors
+    /// of the expected size, and a question nearer its answer than other text.
+    fn check(&mut self) -> Result<()> {
+        let size = TextEmbedding::get_model_info(&self.spec.kind)?.dim;
+        let query = self.embed_query("how often should I change my passwords")?;
+        let mut scores = Vec::new();
+        for note in ["Replace credentials every ninety days.", "Let the dough rise overnight in the fridge."] {
+            let text = format!("{}{note}", self.spec.passage_prefix);
+            let v = self.embed(&[text])?.pop().context("the model returned nothing")?;
+            ensure!(v.len() == size && query.len() == size, "expected vectors of {size} numbers, got {}", v.len());
+            scores.push(v.iter().zip(&query).map(|(a, b)| a * b).sum::<f32>());
+        }
+        ensure!(scores[0] > scores[1], "it does not tell related text from unrelated text");
+        Ok(())
+    }
 }
 
 fn embed_pending(store: &mut Store, embedder: &mut Embedder, quiet: bool) -> Result<usize> {
@@ -147,6 +173,7 @@ fn embed_pending(store: &mut Store, embedder: &mut Embedder, quiet: bool) -> Res
     // 32 × 512 batch needs tens of GB), so this bound is what keeps it near 1 GB.
     let mut sized: Vec<(usize, i64, String)> = Vec::with_capacity(pending.len());
     for (id, text) in pending {
+        let text = format!("{}{text}", embedder.spec.passage_prefix);
         sized.push((embedder.tokens(&text)?, id, text));
     }
     sized.sort_by_key(|(n, _, _)| *n);
@@ -215,11 +242,50 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         cli.index = true;
     }
-    let roots = Roots::load(&cli.root, &home())?;
-    let mut store = Store::open(&cli.db, MODEL_ID)?;
+    // PDS_MODEL is for one run, like PDS_ROOT and PDS_DB.
+    let current = match std::env::var("PDS_MODEL") {
+        Ok(name) if !name.trim().is_empty() => model::find(&name).context("PDS_MODEL")?,
+        _ => match model::load(&home()) {
+            // Naming a model must work even when the saved one is no good.
+            Err(_) if matches!(cli.model, Some(Some(_))) => &model::MODELS[0],
+            saved => saved?,
+        },
+    };
+    let mut embedder = Embedder::new(current, cli.quiet);
+    match &cli.model {
+        Some(None) => {
+            for m in model::MODELS {
+                let mark = if m.name == current.name { '*' } else { ' ' };
+                println!("{mark} {:<22} {:>3} MB  {}", m.name, m.download_mb, m.about);
+            }
+            return Ok(());
+        }
+        Some(Some(name)) => {
+            embedder.spec = model::find(name)?;
+            if !cli.quiet {
+                eprintln!("pds: checking {} (a {} MB download the first time)…", embedder.spec.name, embedder.spec.download_mb);
+            }
+            embedder.check().with_context(|| format!("cannot use {}; the model has not been changed", embedder.spec.name))?;
+            model::save(embedder.spec, &home())?;
+            if !cli.quiet {
+                eprintln!("pds: now using {}", embedder.spec.name);
+            }
+            cli.index = true;
+        }
+        None => {}
+    }
+    let roots = match Roots::load(&cli.root, &home()) {
+        // The switch itself worked; there is just nothing to index yet.
+        Err(e) if matches!(cli.model, Some(Some(_))) => {
+            eprintln!("pds: {e:#}");
+            return Ok(());
+        }
+        roots => roots?,
+    };
+    let mut store = Store::open(&cli.db, embedder.spec.name)?;
     if cli.rebuild {
         store.reset()?;
-        store = Store::open(&cli.db, MODEL_ID)?;
+        store = Store::open(&cli.db, embedder.spec.name)?;
     }
     if !cli.quiet && !cli.folders {
         for dir in &roots.missing {
@@ -256,7 +322,6 @@ fn run(mut cli: Cli) -> Result<()> {
             eprintln!("pds: skipped {} (permission denied)", dir.display());
         }
     }
-    let mut embedder = Embedder { model: None, quiet: cli.quiet };
     let query = cli.query.join(" ");
 
     if cli.alfred && query.trim().is_empty() {
@@ -292,8 +357,8 @@ fn run(mut cli: Cli) -> Result<()> {
     }
     if !cli.lex {
         embed_pending(&mut store, &mut embedder, cli.quiet)?;
-        let q = embedder.embed(&[format!("{QUERY_PREFIX}{query}")])?;
-        rankings.push(store.dense(&q[0], limit)?);
+        let q = embedder.embed_query(&query)?;
+        rankings.push(store.dense(&q, limit)?);
     }
 
     for ranking in &mut rankings {

@@ -34,6 +34,6 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/.cache/pds/models
-          key: model-bge-small-en-v1.5
+          key: models-bge-small-en-v1.5-all-minilm-l6-v2
       - name: Index and search real files
         run: bash tests/smoke.sh target/release/pds

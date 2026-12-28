@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end check: index two notes, then search them by keyword and by
-# meaning. Downloads the embedding model on first use.
+# meaning. Downloads two embedding models on first use.
 #
 #   bash tests/smoke.sh target/release/pds
 set -euo pipefail
@@ -30,3 +30,11 @@ expect bread.md -l dough
 # No words in common with the note, so only the embeddings can find it.
 expect keys.md -s how often should I change my passwords
 expect keys.md credentials
+
+# Another model gets its own vectors, and the first one's are still there after.
+PDS_MODEL=all-minilm-l6-v2 expect keys.md -s how often should I change my passwords
+again=$("$pds" --index 2>&1)
+case "$again" in
+  *embedding*) echo "FAILED: switching back embedded the notes again" >&2; exit 1 ;;
+  *) echo "ok: switching back needs no embedding" ;;
+esac
