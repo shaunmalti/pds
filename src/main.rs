@@ -274,6 +274,18 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         None => {}
     }
+    // Ask a new user for their folder, but only where someone can answer.
+    // `-q` marks runs that nobody is watching, such as the shell helpers'.
+    let can_ask = std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !cli.quiet && !cli.alfred;
+    let needs_folder = cli.root.is_empty() && cli.model.is_none() && !cli.folders;
+    if can_ask && needs_folder && !roots::any_listed(&home())? {
+        // The home folder holds far more than notes, so never suggest it.
+        let real_home = home().canonicalize().ok();
+        let here = std::env::current_dir().ok().filter(|d| d.parent().is_some() && Some(d) != real_home.as_ref());
+        if let Some(dir) = roots::ask(&mut std::io::stdin().lock(), here.as_deref(), &home())? {
+            added = roots::add(&[dir], &home())?;
+        }
+    }
     let roots = match Roots::load(&cli.root, &home()) {
         // The switch itself worked; there is just nothing to index yet.
         Err(e) if matches!(cli.model, Some(Some(_))) => {
@@ -308,7 +320,7 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if cli.index && !cli.quiet {
+    if (cli.index || !added.is_empty()) && !cli.quiet {
         for a in &added {
             match a {
                 Added::New(dir) => eprintln!("pds: added {} ({})", dir.display(), notes(store.files_under(dir)?)),

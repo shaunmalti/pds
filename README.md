@@ -57,6 +57,8 @@ subfolder. You can name several folders at once, or go to a folder and run
 `pds --add` with no name. The first time
 takes a few minutes if you have hundreds of notes.
 
+If you skip this step, pds asks for the folder the first time you search.
+
 **3. Search**
 
 ```

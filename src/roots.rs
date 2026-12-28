@@ -3,6 +3,7 @@
 //! `--root` / `PDS_ROOT` win when given. Otherwise the folders come from the
 //! roots file, one per line; a line starting with `!` is a path to leave out.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -55,6 +56,47 @@ fn read(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HEADER.to_string()),
         text => text.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Whether the roots file has any folders, there now or not.
+pub fn any_listed(home: &Path) -> Result<bool> {
+    Ok(!parse(&read(&file(home))?, home).0.is_empty())
+}
+
+/// Ask where the notes are, until the answer is a folder. `suggested` is used
+/// for an empty answer. None means there was no answer.
+pub fn ask(input: &mut impl BufRead, suggested: Option<&Path>, home: &Path) -> Result<Option<PathBuf>> {
+    eprintln!("pds doesn't know where your notes are yet.");
+    loop {
+        match suggested {
+            Some(dir) => eprint!("Which folder are they in? [{}] ", dir.display()),
+            None => eprint!("Which folder are they in? "),
+        }
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            eprintln!();
+            return Ok(None);
+        }
+        let answer = line.trim();
+        if answer.is_empty() {
+            return Ok(suggested.map(Path::to_path_buf));
+        }
+        // A folder dragged into the terminal arrives quoted or escaped.
+        let unquoted = ['\'', '"'].iter().find_map(|q| answer.strip_prefix(*q)?.strip_suffix(*q));
+        let path = match unquoted {
+            Some(inner) => inner.to_string(),
+            None => answer.replace("\\ ", " "),
+        };
+        let dir = match path.strip_prefix('~') {
+            Some("") => home.to_path_buf(),
+            Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+            _ => PathBuf::from(&path),
+        };
+        if dir.is_dir() {
+            return Ok(Some(dir));
+        }
+        eprintln!("{path} is not a folder. Try again, or press Ctrl-C to stop.");
     }
 }
 
@@ -194,6 +236,21 @@ mod tests {
         // An excluded subfolder is not covered, so it can be added.
         std::fs::write(file(&home), "~/notes\n!~/notes/work\n").unwrap();
         assert_eq!(add(&[deep.clone()], &home).unwrap(), [Added::New(deep)]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn ask_repeats_until_it_gets_a_folder() {
+        let home = temp_home("ask");
+        std::fs::create_dir_all(home.join("my notes")).unwrap();
+        let answer = |text: &str, suggested| ask(&mut text.as_bytes(), suggested, &home).unwrap();
+        let notes = home.join("my notes");
+        assert_eq!(answer("nope\n~/my notes\n", None), Some(notes.clone()));
+        assert_eq!(answer("~/my\\ notes \n", None), Some(notes.clone()));
+        assert_eq!(answer(&format!("'{}'\n", notes.display()), None), Some(notes.clone()));
+        assert_eq!(answer("\n", Some(&notes)), Some(notes.clone()));
+        assert_eq!(answer("\n", None), None);
+        assert_eq!(answer("", Some(&home)), None);
         std::fs::remove_dir_all(home).unwrap();
     }
 
