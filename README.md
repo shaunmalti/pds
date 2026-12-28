@@ -26,6 +26,9 @@ result shows the section it came from, the file and line, and a snippet.
 Your notes never leave your computer. pds only goes online once, to download
 its search model (about 130 MB).
 
+For why pds exists and how it came about, read
+[the write-up on my site](https://shaunmarkham.com/projects/pds/).
+
 ## Quick start
 
 **1. Install pds**
