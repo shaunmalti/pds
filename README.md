@@ -24,7 +24,7 @@ That note shares no words with the question; pds found it by meaning. Each
 result shows the section it came from, the file and line, and a snippet.
 
 Your notes never leave your computer. pds only goes online once, to download
-its search model (about 130 MB).
+its search model (about 130 MB). No account or API key is needed.
 
 For why pds exists and how it came about, read
 [the write-up on my site](https://shaunmarkham.com/projects/pds/).
