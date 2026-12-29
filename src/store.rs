@@ -4,7 +4,7 @@
 //! are re-chunked, and chunks without a vector are embedded the next time the
 //! model is loaded. Keyword search therefore never has to wait for the model.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use walkdir::WalkDir;
 
-use crate::chunk::chunk_markdown;
+use crate::chunk::chunk;
+use crate::types::{self, Kind, Types};
 
 /// Bump when the schema or chunking changes, to force a rebuild.
 const SCHEMA_VERSION: &str = "4";
@@ -44,6 +45,9 @@ pub struct SyncReport {
     pub removed: usize,
     /// Folders that could not be opened, and so were left out.
     pub unreadable: Vec<PathBuf>,
+    /// Files of types pds can read but that are switched off, counted by type
+    /// name.
+    pub other: BTreeMap<&'static str, usize>,
 }
 
 impl SyncReport {
@@ -146,15 +150,21 @@ impl Store {
         Ok(())
     }
 
-    /// Bring chunk text in line with the Markdown files under `roots`.
+    /// Bring chunk text in line with the files of `types` under `roots`.
     /// Files are keyed by absolute path, so overlapping roots count once.
     /// What is indexed from `missing` or unreadable folders is kept, so they
     /// need no re-embedding when they come back.
-    pub fn sync(&mut self, roots: &[PathBuf], excludes: &[PathBuf], missing: &[PathBuf]) -> Result<SyncReport> {
+    pub fn sync(
+        &mut self,
+        roots: &[PathBuf],
+        excludes: &[PathBuf],
+        missing: &[PathBuf],
+        types: &Types,
+    ) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         let mut on_disk = HashMap::new();
         for root in roots {
-            scan(root, excludes, &mut on_disk, &mut report.unreadable)?;
+            scan(root, excludes, types, &mut on_disk, &mut report)?;
         }
         let indexed: HashMap<String, (i64, i64)> = {
             let mut stmt = self.conn.prepare("SELECT path, mtime, size FROM files")?;
@@ -172,7 +182,8 @@ impl Store {
             delete_file(&tx, path)?;
             let text = std::fs::read_to_string(path).unwrap_or_default();
             let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path);
-            let doc = chunk_markdown(&text, stem);
+            let kind = types::of(Path::new(path)).map_or(Kind::Text, |t| t.kind);
+            let doc = chunk(&text, kind, stem);
             for c in &doc.chunks {
                 tx.execute(
                     "INSERT INTO chunks (path, title, heading, line, body) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -334,13 +345,18 @@ pub fn is_skipped(name: &OsStr) -> bool {
     name.to_str().is_some_and(|n| n.starts_with('.') || SKIP_DIRS.contains(&n))
 }
 
-/// Adds the Markdown files under `root` to `out` as absolute path →
+/// A plain text file larger than this is more likely a log or a data dump
+/// than a note, and would fill the index with thousands of chunks.
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+
+/// Adds the files of `types` under `root` to `out` as absolute path →
 /// (mtime ns, size). Skips hidden and dependency directories and `excludes`.
 fn scan(
     root: &Path,
     excludes: &[PathBuf],
+    types: &Types,
     out: &mut HashMap<String, (i64, i64)>,
-    unreadable: &mut Vec<PathBuf>,
+    report: &mut SyncReport,
 ) -> Result<()> {
     let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
         e.depth() == 0 || !(is_skipped(e.file_name()) || excludes.iter().any(|x| x == e.path()))
@@ -349,16 +365,24 @@ fn scan(
         let entry = match entry {
             // One locked folder should not stop the rest being searched.
             Err(e) if e.io_error().is_some_and(|io| io.kind() == ErrorKind::PermissionDenied) => {
-                unreadable.extend(e.path().map(Path::to_path_buf));
+                report.unreadable.extend(e.path().map(Path::to_path_buf));
                 continue;
             }
             entry => entry?,
         };
         let path = entry.path();
-        if !entry.file_type().is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(file_type) = types::of(path) else { continue };
+        if !types.has(file_type) {
+            *report.other.entry(file_type.name).or_default() += 1;
             continue;
         }
         let meta = entry.metadata()?;
+        if file_type.kind == Kind::Text && meta.len() > MAX_TEXT_BYTES {
+            continue;
+        }
         let mtime = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
@@ -383,7 +407,7 @@ mod tests {
         let db = dir.join("index.db");
 
         let mut a = Store::open(&db, "a").unwrap();
-        a.sync(&[notes.clone()], &[], &[]).unwrap();
+        a.sync(&[notes.clone()], &[], &[], &Types::default()).unwrap();
         let id = a.pending_embeddings().unwrap()[0].0;
         a.save_embeddings(&[(id, vec![1.0, 0.0])]).unwrap();
 
@@ -394,7 +418,7 @@ mod tests {
         assert!(Store::open(&db, "a").unwrap().pending_embeddings().unwrap().is_empty());
 
         std::fs::remove_file(notes.join("n.md")).unwrap();
-        b.sync(&[notes], &[], &[]).unwrap();
+        b.sync(&[notes], &[], &[], &Types::default()).unwrap();
         let left: i64 = b.conn.query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
         std::fs::remove_dir_all(dir).unwrap();
@@ -438,15 +462,43 @@ mod tests {
             std::fs::write(d.join("n.md"), "# Note\n\nzebra\n").unwrap();
         }
         let mut store = Store::open(&dir.join("index.db"), "test").unwrap();
-        store.sync(&[here.clone(), away.clone()], &[], &[]).unwrap();
+        store.sync(&[here.clone(), away.clone()], &[], &[], &Types::default()).unwrap();
         std::fs::remove_dir_all(&away).unwrap();
 
-        let report = store.sync(&[here.clone()], &[], &[away.clone()]).unwrap();
+        let report = store.sync(&[here.clone()], &[], &[away.clone()], &Types::default()).unwrap();
         assert!(!report.changed());
         assert_eq!(store.chunks_under(&[away.clone()]).unwrap().len(), 1);
 
-        assert_eq!(store.sync(&[here], &[], &[]).unwrap().removed, 1);
+        assert_eq!(store.sync(&[here], &[], &[], &Types::default()).unwrap().removed, 1);
         assert!(store.chunks_under(&[away]).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_types_switched_on_are_indexed() {
+        let dir = std::env::temp_dir().join(format!("pds-test-types-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let notes = dir.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("a.md"), "# A\n\nzebra\n").unwrap();
+        std::fs::write(notes.join("b.tex"), "\\section{B}\nzebra\n").unwrap();
+        std::fs::write(notes.join("c.TXT"), "zebra\n").unwrap();
+        std::fs::write(notes.join("big.txt"), "zebra ".repeat(200_000)).unwrap();
+        std::fs::write(notes.join("d.pdf"), "zebra\n").unwrap();
+        let mut store = Store::open(&dir.join("index.db"), "test").unwrap();
+
+        let report = store.sync(&[notes.clone()], &[], &[], &Types::default()).unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(report.other, BTreeMap::from([("tex", 1), ("txt", 2)]));
+
+        let all = Types::parse("all").unwrap();
+        let report = store.sync(&[notes.clone()], &[], &[], &all).unwrap();
+        assert_eq!((report.added, report.other.len()), (2, 0), "big.txt is over the size limit");
+        assert_eq!(store.chunk(store.lexical("\"b\"", 5).unwrap()[0]).unwrap().heading, "B");
+
+        // Switching a type off takes its files out again.
+        assert_eq!(store.sync(&[notes], &[], &[], &Types::default()).unwrap().removed, 2);
+        assert_eq!(store.stats().unwrap().0, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

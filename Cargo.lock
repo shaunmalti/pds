@@ -1431,6 +1431,7 @@ dependencies = [
  "clap",
  "fastembed",
  "rusqlite",
+ "serde_json",
  "walkdir",
 ]
 
