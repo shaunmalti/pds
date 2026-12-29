@@ -91,6 +91,10 @@ impl Store {
 
     /// Move vectors out of `chunks` into their own table, one per model.
     fn upgrade_v3(&self) -> Result<()> {
+        // An index that went from version 4 back to 3, by way of an older pds
+        // on the same computer, still has a version 4 `embeddings` table. The
+        // older pds rebuilt `chunks`, so those vectors belong to other chunks.
+        self.conn.execute_batch("DROP TABLE IF EXISTS embeddings")?;
         self.conn.execute_batch(EMBEDDINGS)?;
         self.conn.execute(
             "INSERT INTO embeddings (model, chunk, emb) SELECT ?1, id, emb FROM chunks WHERE emb IS NOT NULL",
@@ -440,7 +444,12 @@ mod tests {
                  CREATE TABLE chunks (id INTEGER PRIMARY KEY, path TEXT NOT NULL, title TEXT NOT NULL,
                      heading TEXT NOT NULL, line INTEGER NOT NULL, body TEXT NOT NULL, emb BLOB);
                  CREATE INDEX chunks_path ON chunks(path);
-                 INSERT INTO chunks VALUES (1, '/n.md', 't', '', 1, 'b', x'0000803F'), (2, '/n.md', 't', '', 2, 'c', NULL);",
+                 INSERT INTO chunks VALUES (1, '/n.md', 't', '', 1, 'b', x'0000803F'), (2, '/n.md', 't', '', 2, 'c', NULL);
+                 -- Left behind when an older pds rebuilt a version 4 index as version 3.
+                 CREATE TABLE embeddings (model TEXT NOT NULL, chunk INTEGER NOT NULL, emb BLOB NOT NULL,
+                     PRIMARY KEY (model, chunk));
+                 CREATE INDEX embeddings_chunk ON embeddings(chunk);
+                 INSERT INTO embeddings VALUES ('bge-small-en-v1.5', 2, x'0000803F'), ('bge-small-en-v1.5', 9, x'0000803F');",
             )
             .unwrap();
         let store = Store::open(&db, "bge-small-en-v1.5").unwrap();
