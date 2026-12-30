@@ -1,12 +1,14 @@
-//! pds: hybrid search over folders of Markdown notes.
+//! pds: hybrid search over folders of notes: Markdown, and other text formats.
 //!
 //! Keyword search (SQLite FTS5, BM25) and meaning search (embeddings
 //! from a small local model) are run separately and merged with reciprocal rank fusion.
 
 mod chunk;
+mod mcp;
 mod model;
 mod roots;
 mod store;
+mod types;
 
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
@@ -19,6 +21,7 @@ use fastembed::{TextEmbedding, TextInitOptions};
 use model::Model;
 use roots::{Added, Roots};
 use store::Store;
+use types::Types;
 
 /// Padded tokens per embedding batch (batch size × longest input).
 const BATCH_TOKENS: usize = 512;
@@ -36,7 +39,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 #[derive(Parser)]
-#[command(version, about = "Hybrid keyword + meaning search over your Markdown notes")]
+#[command(version, about = "Hybrid keyword + meaning search over your notes: Markdown, LaTeX and other text files")]
 struct Cli {
     /// What to search for
     query: Vec<String>,
@@ -55,6 +58,17 @@ struct Cli {
     /// Print results as Alfred Script Filter JSON
     #[arg(long, conflicts_with = "paths")]
     alfred: bool,
+    /// Print results as JSON, with the full text of each section
+    #[arg(long, conflicts_with_all = ["paths", "alfred"])]
+    json: bool,
+    /// Run as an MCP server on stdin and stdout, so an AI assistant can search
+    /// your notes
+    #[arg(long, conflicts_with_all = ["query", "num", "lex", "sem", "paths", "alfred", "json", "model", "types", "index", "rebuild", "add", "remove", "folders"])]
+    mcp: bool,
+    /// Choose the kinds of file to search, as in `--types md,tex`. Lists the
+    /// kinds if none is named
+    #[arg(long, value_name = "LIST", num_args = 0..=1, conflicts_with_all = ["query", "add", "remove", "folders", "model"])]
+    types: Option<Option<String>>,
     /// Switch to another model for searching by meaning. Lists the models if
     /// none is named
     #[arg(long, value_name = "NAME", num_args = 0..=1, conflicts_with_all = ["query", "add", "remove", "folders", "lex"])]
@@ -68,7 +82,7 @@ struct Cli {
     /// No progress output
     #[arg(short, long)]
     quiet: bool,
-    /// Folder of Markdown files to search; repeat for several. Defaults to the
+    /// Folder of notes to search; repeat for several. Defaults to the
     /// folders in ~/.config/pds/roots
     #[arg(long, env = "PDS_ROOT", value_delimiter = ':')]
     root: Vec<PathBuf>,
@@ -89,9 +103,25 @@ struct Cli {
 
 fn notes(n: usize) -> String {
     match n {
-        0 => "no .md files".to_string(),
+        0 => "no notes found".to_string(),
         1 => "1 note".to_string(),
         n => format!("{n} notes"),
+    }
+}
+
+/// Which of the two searches to run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Both,
+    Keyword,
+    Meaning,
+}
+
+/// The file types for this run. PDS_TYPES is for one run, like PDS_ROOT.
+fn current_types() -> Result<Types> {
+    match std::env::var("PDS_TYPES") {
+        Ok(list) if !list.trim().is_empty() => Types::parse(&list).context("PDS_TYPES"),
+        _ => types::load(&home()),
     }
 }
 
@@ -274,10 +304,46 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         None => {}
     }
+    let mut types = match current_types() {
+        // Naming the types must work even when the saved ones are no good.
+        Err(_) if matches!(cli.types, Some(Some(_))) => Types::default(),
+        types => types?,
+    };
+    match &cli.types {
+        Some(None) => {
+            for t in types::TYPES {
+                let mark = if types.has(t) { '*' } else { ' ' };
+                let extensions: Vec<String> = t.extensions.iter().map(|e| format!(".{e}")).collect();
+                println!("{mark} {:<4} {:<32} {}", t.name, extensions.join(" "), t.about);
+            }
+            return Ok(());
+        }
+        Some(Some(list)) => {
+            types = Types::parse(list)?;
+            types::save(&types, &home())?;
+            if !cli.quiet {
+                eprintln!("pds: now searching these file types: {}", types.names());
+            }
+            cli.index = true;
+        }
+        None => {}
+    }
+    if cli.mcp {
+        // The folders and file types are read again for each search, so a
+        // change made while the server runs is not undone by its next sync.
+        return mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), |request| {
+            let roots = Roots::load(&cli.root, &home())?;
+            let mut store = Store::open(&cli.db, embedder.spec.name)?;
+            let report = store.sync(&roots.dirs, &roots.excludes, &roots.missing, &current_types()?)?;
+            let away: Vec<PathBuf> = roots.missing.iter().chain(&report.unreadable).cloned().collect();
+            let rows = search(&mut store, &mut embedder, &request.query, request.mode, request.limit, &away, cli.quiet)?;
+            Ok(mcp_text(&rows))
+        });
+    }
     // Ask a new user for their folder, but only where someone can answer.
     // `-q` marks runs that nobody is watching, such as the shell helpers'.
     let can_ask = std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !cli.quiet && !cli.alfred;
-    let needs_folder = cli.root.is_empty() && cli.model.is_none() && !cli.folders;
+    let needs_folder = cli.root.is_empty() && cli.model.is_none() && cli.types.is_none() && !cli.folders;
     if can_ask && needs_folder && !roots::any_listed(&home())? {
         // The home folder holds far more than notes, so never suggest it.
         let real_home = home().canonicalize().ok();
@@ -288,7 +354,7 @@ fn run(mut cli: Cli) -> Result<()> {
     }
     let roots = match Roots::load(&cli.root, &home()) {
         // The switch itself worked; there is just nothing to index yet.
-        Err(e) if matches!(cli.model, Some(Some(_))) => {
+        Err(e) if matches!(cli.model, Some(Some(_))) || cli.types.is_some() => {
             eprintln!("pds: {e:#}");
             return Ok(());
         }
@@ -304,7 +370,7 @@ fn run(mut cli: Cli) -> Result<()> {
             eprintln!("pds: skipping {0} (not found; if it is gone for good: pds --remove '{0}')", dir.display());
         }
     }
-    let report = store.sync(&roots.dirs, &roots.excludes, &roots.missing)?;
+    let report = store.sync(&roots.dirs, &roots.excludes, &roots.missing, &types)?;
     if report.changed() && !cli.quiet {
         eprintln!(
             "pds: indexed {} new, {} changed, {} removed",
@@ -333,6 +399,18 @@ fn run(mut cli: Cli) -> Result<()> {
         for dir in &report.unreadable {
             eprintln!("pds: skipped {} (permission denied)", dir.display());
         }
+        // Someone adding a folder of LaTeX or Org notes should learn that pds
+        // can read them, and how to switch that on.
+        if !added.is_empty() && !report.other.is_empty() {
+            let found: Vec<String> = report.other.iter().map(|(name, n)| format!("{n} {name}")).collect();
+            let names: Vec<&str> = report.other.keys().copied().collect();
+            eprintln!(
+                "pds: also found files that are not searched ({}); to search them too: pds --types {},{}",
+                found.join(", "),
+                types.names(),
+                names.join(",")
+            );
+        }
     }
     let query = cli.query.join(" ");
 
@@ -357,33 +435,74 @@ fn run(mut cli: Cli) -> Result<()> {
     }
 
     let terms = query_terms(&query);
-    // Notes that cannot be opened now stay out of the results. Fetch that
-    // many extra candidates, so they do not crowd out the rest.
+    let mode = match (cli.lex, cli.sem) {
+        (true, _) => Mode::Keyword,
+        (_, true) => Mode::Meaning,
+        _ => Mode::Both,
+    };
     let away: Vec<PathBuf> = roots.missing.iter().chain(&report.unreadable).cloned().collect();
-    let hidden = store.chunks_under(&away)?;
+    let rows = search(&mut store, &mut embedder, &query, mode, cli.num, &away, cli.quiet)?;
+    if cli.json {
+        println!("{}", results_json(&rows));
+    } else if cli.alfred {
+        let mut items: Vec<String> = rows.iter().map(|row| alfred_item(row, &roots.dirs, &terms)).collect();
+        if items.is_empty() {
+            items.push(r#"{"title":"No matches","valid":false}"#.to_string());
+        }
+        println!(r#"{{"items":[{}]}}"#, items.join(","));
+    } else {
+        let color = !cli.paths && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        for (i, row) in rows.iter().enumerate() {
+            if cli.paths {
+                println!("{}:{}", row.path, row.line);
+            } else {
+                print_hit(i + 1, row, &roots.dirs, &terms, color);
+            }
+        }
+        if rows.is_empty() && !cli.quiet {
+            eprintln!("pds: no matches");
+        }
+    }
+    Ok(())
+}
+
+/// The best `num` sections for `query`, best first. Notes under `away`
+/// cannot be opened now, so they are left out.
+fn search(
+    store: &mut Store,
+    embedder: &mut Embedder,
+    query: &str,
+    mode: Mode,
+    num: usize,
+    away: &[PathBuf],
+    quiet: bool,
+) -> Result<Vec<store::ChunkRow>> {
+    let terms = query_terms(query);
+    // Fetch as many extra candidates as there are hidden chunks, so they do
+    // not crowd out the rest.
+    let hidden = store.chunks_under(away)?;
     let limit = CANDIDATES + hidden.len();
     let mut rankings: Vec<Vec<i64>> = Vec::new();
-    if !cli.sem && !terms.is_empty() {
+    if mode != Mode::Meaning && !terms.is_empty() {
         let fts = terms.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR ");
         rankings.push(store.lexical(&fts, limit)?);
     }
-    if !cli.lex {
-        embed_pending(&mut store, &mut embedder, cli.quiet)?;
-        let q = embedder.embed_query(&query)?;
+    if mode != Mode::Keyword {
+        embed_pending(store, embedder, quiet)?;
+        let q = embedder.embed_query(query)?;
         rankings.push(store.dense(&q, limit)?);
     }
-
     for ranking in &mut rankings {
         ranking.retain(|id| !hidden.contains(id));
         ranking.truncate(CANDIDATES);
     }
-    let hits = fuse(&rankings);
     let mut per_doc: HashMap<String, usize> = HashMap::new();
     let mut sections: HashSet<(String, String)> = HashSet::new();
-    let mut shown = 0;
-    let mut alfred_items: Vec<String> = Vec::new();
-    let color = !cli.paths && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    for id in hits {
+    let mut rows = Vec::new();
+    for id in fuse(&rankings) {
+        if rows.len() >= num {
+            break;
+        }
         let row = store.chunk(id)?;
         // Overlapping windows of one long section count once.
         if !sections.insert((row.path.clone(), row.heading.clone())) {
@@ -394,27 +513,50 @@ fn run(mut cli: Cli) -> Result<()> {
             continue;
         }
         *seen += 1;
-        shown += 1;
-        if cli.alfred {
-            alfred_items.push(alfred_item(&row, &roots.dirs, &terms));
-        } else if cli.paths {
-            println!("{}:{}", row.path, row.line);
-        } else {
-            print_hit(shown, &row, &roots.dirs, &terms, color);
-        }
-        if shown >= cli.num {
-            break;
-        }
+        rows.push(row);
     }
-    if cli.alfred {
-        if alfred_items.is_empty() {
-            alfred_items.push(r#"{"title":"No matches","valid":false}"#.to_string());
-        }
-        println!(r#"{{"items":[{}]}}"#, alfred_items.join(","));
-    } else if shown == 0 && !cli.quiet {
-        eprintln!("pds: no matches");
+    Ok(rows)
+}
+
+/// Results as a JSON array, best first. `text` is the whole section, or one
+/// window of a long one, so a program need not open the file to read it.
+fn results_json(rows: &[store::ChunkRow]) -> String {
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            serde_json::json!({
+                "rank": i + 1,
+                "title": row.title,
+                "heading": row.heading,
+                "path": row.path,
+                "line": row.line,
+                "text": row.body,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// Results as the text an AI assistant reads: where each section is, then
+/// all of its text.
+fn mcp_text(rows: &[store::ChunkRow]) -> String {
+    if rows.is_empty() {
+        return "No matches.".to_string();
     }
-    Ok(())
+    let hits: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let location = if row.heading.is_empty() {
+                row.title.clone()
+            } else {
+                format!("{} › {}", row.title, row.heading)
+            };
+            format!("{}. {location}\n{}:{}\n\n{}", i + 1, row.path, row.line, row.body)
+        })
+        .collect();
+    hits.join("\n\n---\n\n")
 }
 
 /// A path as shown in results: relative to its root, and prefixed with the
@@ -645,5 +787,33 @@ mod tests {
         let out = clip(&line, &["needl".to_string()], 60);
         assert!(out.contains("needle"));
         assert!(out.starts_with('…') && out.ends_with('…'));
+    }
+
+    fn row(heading: &str) -> store::ChunkRow {
+        store::ChunkRow {
+            path: "/notes/keys.md".to_string(),
+            title: "Keys".to_string(),
+            heading: heading.to_string(),
+            line: 4,
+            body: "Say \"rotate\".\nEvery ninety days.".to_string(),
+        }
+    }
+
+    #[test]
+    fn results_json_is_valid_and_keeps_the_whole_text() {
+        let parsed: serde_json::Value = serde_json::from_str(&results_json(&[row("Rotation")])).unwrap();
+        assert_eq!(parsed[0]["rank"], 1);
+        assert_eq!(parsed[0]["path"], "/notes/keys.md");
+        assert_eq!(parsed[0]["line"], 4);
+        assert_eq!(parsed[0]["text"], "Say \"rotate\".\nEvery ninety days.");
+        assert_eq!(results_json(&[]), "[]");
+    }
+
+    #[test]
+    fn mcp_text_gives_each_section_its_place_and_text() {
+        let text = mcp_text(&[row("Rotation"), row("")]);
+        assert!(text.starts_with("1. Keys › Rotation\n/notes/keys.md:4\n\nSay \"rotate\"."));
+        assert!(text.contains("\n\n---\n\n2. Keys\n/notes/keys.md:4\n"));
+        assert_eq!(mcp_text(&[]), "No matches.");
     }
 }

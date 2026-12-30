@@ -6,9 +6,10 @@
 ![Platforms: macOS (Apple silicon) and Linux](https://img.shields.io/badge/platforms-macOS%20(Apple%20silicon)%20%7C%20Linux-lightgrey)
 
 pds is a command-line tool for searching your own documents: the notes, guides
-and write-ups you keep as Markdown (`.md`) files on your computer. Type a few
-keywords or ask a question, and it finds the sections that match, by keyword
-**and** by meaning.
+and write-ups you keep as text files on your computer. It reads Markdown
+(`.md`) files, and can also read [LaTeX, reStructuredText, Org and plain
+text](#choosing-file-types). Type a few keywords or ask a question, and it finds
+the sections that match, by keyword **and** by meaning.
 
 It's for when you've written something down, or had an AI assistant write it for
 you, and can't remember which file it's in or how it was worded.
@@ -25,6 +26,9 @@ result shows the section it came from, the file and line, and a snippet.
 
 Your notes never leave your computer. pds only goes online once, to download
 its search model (about 130 MB). No account or API key is needed.
+
+An AI assistant such as Claude can [search your notes through pds](#search-from-an-ai-assistant)
+too, so it checks what you have already written before it writes something new.
 
 For why pds exists and how it came about, read
 [the write-up on my site](https://shaunmarkham.com/projects/pds/).
@@ -52,7 +56,7 @@ You can also download it from the
 pds --add ~/notes
 ```
 
-This adds the folder and everything inside it: every `.md` file, in every
+This adds the folder and everything inside it: every Markdown file, in every
 subfolder. You can name several folders at once, or go to a folder and run
 `pds --add` with no name. The first time
 takes a few minutes if you have hundreds of notes.
@@ -76,10 +80,13 @@ New and edited notes are picked up automatically the next time you search.
 | `pds -s <query>` | Meaning only |
 | `pds -n 20 <query>` | Show 20 results instead of 8 |
 | `pds -p <query>` | Print just `path:line`, for use in scripts |
+| `pds --json <query>` | Print results as JSON, with the full text of each section |
 | `pds --add <folder>...` | Add folders and all their subfolders (`-a` for short) |
 | `pds --folders` | List your folders and how many notes each has |
 | `pds --remove <folder>` | Stop searching a folder; your files are not touched |
+| `pds --types` | List the file types, or choose them with `pds --types md,tex` |
 | `pds --model` | List the models, or switch with `pds --model <name>` |
+| `pds --mcp` | Run as a server for an [AI assistant](#search-from-an-ai-assistant) |
 | `pds --index` | Update the index now, without searching |
 | `pds --rebuild` | Delete the index and build it again |
 
@@ -111,6 +118,39 @@ comes back. If it's gone for good, use `pds --remove <folder>`.
 
 Hidden folders and `node_modules`, `target`, `vendor`, `venv` and
 `site-packages` are always skipped.
+
+## Choosing file types
+
+pds searches Markdown files unless you tell it otherwise. To see the file types
+it can read, or to choose which ones it searches:
+
+```
+pds --types
+pds --types md,tex
+```
+
+| Type | Files | Sections come from |
+| --- | --- | --- |
+| `md` | `.md` `.markdown` `.mdx` `.qmd` `.rmd` | Headings, down to `###` |
+| `tex` | `.tex` | `\section` and its relatives. The preamble is left out |
+| `rst` | `.rst` | Underlined headings, three levels deep |
+| `org` | `.org` | Headings of one to three stars |
+| `txt` | `.txt` `.text` | Nothing: a plain text file is one section |
+
+Name every type you want, not just the new ones; `pds --types all` turns them
+all on. pds then indexes the files it now searches and drops the ones it no
+longer does. When you add a folder that holds files of a type that is switched
+off, pds says so, and shows the command to switch it on.
+
+Two things to know before you turn a type on:
+
+- If you keep the same note in two formats, say `notes.md` and `notes.tex`, you
+  will get both in your results.
+- Plain text files over 1 MB are skipped, as they are more often logs or data
+  than notes.
+
+To use other types for one run only, set `PDS_TYPES=<list>`, together with
+[a separate index](#using-a-separate-index).
 
 ## Choosing a model
 
@@ -149,7 +189,8 @@ that, it keeps itself up to date.
 
 **When you add a folder**, pds:
 
-1. Finds every `.md` file in it and its subfolders.
+1. Finds every Markdown file in it and its subfolders, and files of any other
+   [types you have switched on](#choosing-file-types).
 2. Splits each note into sections and adds them to the keyword index.
 3. Downloads the search model, the first time only.
 4. Processes each section so it can be found by meaning. This is the slow part.
@@ -191,6 +232,57 @@ you open a terminal:
 
 They use the editor in `$VISUAL` or `$EDITOR`, or VS Code if neither is set.
 
+### Search from an AI assistant
+
+pds can run as a [Model Context Protocol](https://modelcontextprotocol.io)
+(MCP) server. An assistant that supports MCP can then search your notes itself:
+to answer a question from them, or to check what you already have before it
+writes a new note.
+
+For [Claude Code](https://claude.com/claude-code), run:
+
+```
+claude mcp add --scope user pds -- pds --mcp
+```
+
+For other apps, add pds to the app's list of MCP servers. In Claude Desktop
+that is `claude_desktop_config.json`:
+
+```
+{
+  "mcpServers": {
+    "pds": { "command": "/opt/homebrew/bin/pds", "args": ["--mcp"] }
+  }
+}
+```
+
+Use the path that `which pds` prints. The app starts pds when it needs it; you
+don't run `pds --mcp` yourself.
+
+The assistant gets one tool, `search`, which searches the same folders and file
+types as the `pds` command and returns the matching sections with their file
+and line. It can read your notes this way, but not change them. As on the
+command line, a search first indexes any new or edited notes, so the first one
+after adding a lot of notes is slow. After `pds --model <name>`, restart the
+assistant so that the server uses the new model.
+
+To have an assistant always look before it writes, tell it so in its
+instructions. For Claude Code, that could be a line in `~/.claude/CLAUDE.md`:
+
+```
+Before writing a new note, search my notes with pds and extend what is there.
+```
+
+### Use the results in a script
+
+`pds --json <query>` prints a JSON array, best match first. Each result has
+`rank`, `title`, `heading`, `path`, `line` and `text`, which is the full text of
+the section.
+
+```
+pds --json -n 3 rotate a key | jq -r '.[].path'
+```
+
 ### Search from Alfred (Mac)
 
 This needs Alfred's paid Powerpack. Run:
@@ -209,7 +301,7 @@ Then, in Alfred:
 
 ## How it works
 
-pds splits each note into sections and searches them in two ways: by keyword,
+pds splits each note into sections, at its headings, and searches them in two ways: by keyword,
 with SQLite's full-text search (BM25), and by meaning, with an embedding model
 (BGE-small-en-v1.5 unless you [choose another](#choosing-a-model)). It then merges the two lists with reciprocal
 rank fusion, so sections that rank well in both come first.
