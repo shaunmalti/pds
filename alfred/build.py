@@ -70,7 +70,7 @@ fi
 workflow = {
     "bundleid": "io.github.shaunmalti.pds",
     "name": "pds",
-    "description": "Hybrid keyword + meaning search over your Markdown notes",
+    "description": "Hybrid keyword + meaning search over your notes",
     "createdby": "pds",
     "version": "1.0",
     "readme": __doc__,
